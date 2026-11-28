@@ -852,12 +852,25 @@ class UserState(QObject):
             return False, "导入失败：%r" % (e,)
 
     def toggle_favorite(self, text):
+        """切换收藏状态。
+
+        :return: 切换后**是否处于收藏状态**。取消收藏或被拒绝时返回 False。
+
+        ## 为什么要返回状态
+
+        界面需要知道"现在是收藏了还是取消了"来更新按钮文字/图标。
+        原来返回 None，调用方只能事后再 `is_favorite()` 查一次——
+        多一次判断就多一个可能漏的地方。
+        """
         text = str(text)
         if text in self.favorites:
             self.favorites.remove(text)
-        elif self._accepts(text):
+            self._schedule_save()
+            self.changed.emit()
+            return False
+        if self._accepts(text):
             self.favorites.insert(0, text)
-        else:
-            return
-        self._schedule_save()
-        self.changed.emit()
+            self._schedule_save()
+            self.changed.emit()
+            return True
+        return False

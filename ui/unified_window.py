@@ -506,7 +506,7 @@ class UnifiedSettingsWindow(FramelessShell):
             return page
 
         self._lazy_factories = {
-            "library": lambda: LibraryPage(self.data),
+            "library": lambda: LibraryPage(self.data, state=self.state),
             "custom": lambda: CustomKaomojiPage(self.user_kao, self.theme),
             "triggers": lambda: TriggerPage(self.triggers, self.theme),
             "usage": lambda: UsageStatsPage(self.state, self.theme),

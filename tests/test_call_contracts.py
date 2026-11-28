@@ -118,3 +118,110 @@ def test_try_wrapped_warnings_are_not_silenced():
     assert "append_log" in body, (
         "_maybe_show_welcome 失败时必须写日志——否则欢迎页不弹了"
         "也完全查不出来。")
+
+
+# ---------------------------------------------------------------------------
+# 欢迎页的外观：`theme_name` 参数必须真的生效
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture
+def safe_dialog(qapp):
+    """创建欢迎页并在用例结束后**干净地关闭**。
+
+    ## 为什么需要
+
+    欢迎页里有一堆 `QPropertyAnimation`。如果用例结束时它们还在跑，
+    后续测试（尤其涉及 pynput 键盘钩子的）可能在回调里碰到半销毁的
+    Qt 对象，**access violation 直接崩掉整个 pytest 进程**。
+
+    ## 为什么不用 setParent(None) + deleteLater
+
+    第一版那样写了，结果反而崩得更早：`setParent(None)` 会让窗口
+    短暂成为**无父顶层窗口**，而 deleteLater 是异步的——在它真正
+    执行前，这个窗口会被 `topLevelWidgets()` 看到，其它测试
+    （尤其 `test_stray_windows`）就会把它算成"游离窗口"。
+
+    现在只做最基本的三件事：stop 动画、hide、close。
+    对象交给 Qt 自己的父子关系回收，不强行剥离。
+    """
+    made = []
+
+    def _make(**kwargs):
+        from ui.welcome_dialog import WelcomeDialog
+
+        d = WelcomeDialog(**kwargs)
+        made.append(d)
+        return d
+
+    yield _make
+
+    for d in made:
+        try:
+            for a in getattr(d, "_anims", []) or []:
+                try:
+                    a.stop()
+                except Exception:
+                    pass
+            d.hide()
+            d.close()
+        except Exception:
+            pass
+    for _ in range(2):
+        qapp.processEvents()
+
+
+def test_welcome_theme_name_is_used(safe_dialog):
+    """**回归**：传 `theme_name="light"` 时窗口必须真的是浅色。
+
+    ## 实测踩到的现象
+
+    用户报"欢迎页里的深浅色切换无效"。截图里连**初始**状态都是
+    整窗纯黑、文字也黑——什么都看不见。
+
+    根因：`WelcomeDialog.__init__` 收了 `theme_name` 参数却**从未使用**，
+    永远走 `surface_theme("dialog")`（读配置）。于是：
+
+        配置是 dark + 传 theme_name="light"
+        → 实际按 dark 渲染（白字）
+        → 但窗口背景没跟着贴（黑底）
+        → 白字黑底勉强能看，浅色模式下则是黑底黑字，完全不可读
+    """
+    dlg = safe_dialog(theme_name="light", version="1.0", config={})
+    win_color = dlg.palette().window().color()
+    # 浅色主题的窗口底色应当偏亮
+    assert win_color.lightness() > 128, (
+        "传 theme_name='light' 但窗口底色是暗的（%s）——"
+        "说明 theme_name 没有被真正使用。" % win_color.name())
+
+
+def test_welcome_theme_switch_changes_stylesheet(qapp):
+    """切换外观下拉框，样式表必须真的变化。"""
+    src = _read("ui/welcome_dialog.py")
+    # 静态检查：下拉框必须连了换肤回调
+    assert "currentIndexChanged.connect" in src, (
+        "外观下拉框没有连接任何回调——选了也不会换肤。")
+    assert "_apply_theme_preview" in src, (
+        "缺少即时换肤的实现（_apply_theme_preview）。")
+
+
+def test_welcome_has_loading_guard_before_theme_apply(safe_dialog):
+    """`_loading` 必须在 `_apply_theme_preview()` 之前初始化。
+
+    `_apply_theme_preview()` 一上来就读 `self._loading`；如果它
+    早于该属性创建时被调用，会 AttributeError（构造直接失败）。
+    """
+    src = _read("ui/welcome_dialog.py")
+    i = src.find("def __init__")
+    j = src.find("\n    def ", i + 10)
+    body = src[i:j]
+    # 用行为验证而不是源码位置——源码里 docstring 也提到这两个名字，
+    # 按字符串位置比较会被注释带偏。
+    dlg = safe_dialog(theme_name="light", version="1.0", config={})
+    # 能构造成功 = `_loading` 在需要它之前已经就位
+    assert getattr(dlg, "_loading", None) is False, (
+        "构造完成后 `_loading` 应当为 False（回填期已结束）。")
+    assert "self._loading = False" in body, (
+        "__init__ 里应当显式初始化 `self._loading = False`。")

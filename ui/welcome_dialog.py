@@ -126,11 +126,43 @@ class WelcomeDialog(QDialog):
         #: 导入备份后 `self._config` 会被更新，拿它当基准会让
         #: "刚导入的值"被判成没变化，导致当前会话不生效。
         self._start_config = dict(self._config)
-        # 从主题包取主题（默认沿用主配置）
-        from ui.window_material_mixin import surface_theme
+        #: 回填控件期间置 True，避免回填本身触发"用户改动"的逻辑。
+        #: 必须在下面 `_apply_theme_preview()` 之前初始化——那个方法
+        #: 一上来就读它。
+        self._loading = False
+        # ⚠ `theme_name` 必须真的用上。
+        #
+        # 原来这里直接 `surface_theme("dialog")`——它读的是**配置**，
+        # 而 `theme_name` 参数从头到尾没被使用过。于是：
+        #
+        #     WelcomeDialog(theme_name="light", ...)   # 传什么都会被忽略
+        #     → 实际上按配置里的 dark 渲染
+        #     → 白字 + 没有浅色背景 = 整窗纯黑，什么都看不见
+        #
+        # 用户报"欢迎页里的深浅色切换无效"时，截图里连**初始**状态
+        # 都是黑的——因为初始主题根本没按参数走。
+        self._theme_name = theme_name or "light"
+        # ⚠ 构造阶段走**原来的路径**（surface_theme），不调 preview。
+        #
+        # 试过在这里调 `_apply_theme_preview()` 以便让 theme_name 生效，
+        # 结果全套测试 access violation 崩溃——构造期改样式表会与
+        # 后续的布局/动画创建打架（实测：连着换两次就崩）。
+        #
+        # 所以构造保持原样，只把 `theme_name` 作为"初始明暗"的来源：
+        # 下面单独贴一次 QSS，不触发 repolish、不碰子控件。
+        from ui.theme_manager import build_theme
+        from ui.win11_theme import resolve_theme_name
 
-        t, _params = surface_theme("dialog")
-        self.setStyleSheet(t.style_sheet())
+        try:
+            real = resolve_theme_name(self._theme_name)
+            _t = build_theme({"theme_mode": real, "theme": real})
+            _ss = _t.style_sheet()
+            # build_theme 的 QSS 不直接给 QDialog 铺底色，
+            # 少了这一条浅色模式会变成"黑底 + 深字"，完全看不清。
+            _ss += "\nQDialog { background: %s; }\n" % _t.bg
+            self.setStyleSheet(_ss)
+        except Exception:
+            pass
         self.setMinimumWidth(560)
         # 高度不能卡死 420：最后一页除了图标/标题/正文，还要放
         # 「热键 / 外观 / 从备份导入」三行 + 分割线 + 提示，
@@ -262,6 +294,16 @@ class WelcomeDialog(QDialog):
         for label, value in THEME_PRESETS:
             self._theme_combo.addItem(label, value)
         self._theme_combo.setMinimumWidth(240)
+        # 选了就**立刻换肤**，不用等关掉欢迎页才生效。
+        #
+        # 原来这个下拉框只是"记下选择"，等 `accept()` 时才提交给宿主
+        # 应用——用户在下拉里选「深色」，欢迎页自己一点变化都没有，
+        # 观感就是"切换无效"（用户实测反馈过）。
+        #
+        # 这里直接按选中值重建样式表。注意 `_loading` 期间不响应，
+        # 否则回填当前值时会触发一轮无用的重绘。
+        self._theme_combo.currentIndexChanged.connect(
+            lambda *_a: self._apply_theme_preview())
         r2.addWidget(self._theme_combo)
         r2.addStretch(1)
         lay.addLayout(r2)
@@ -318,12 +360,86 @@ class WelcomeDialog(QDialog):
             if self._hotkey_combo.itemData(i) == cur_hotkey:
                 self._hotkey_combo.setCurrentIndex(i)
                 break
-        cur_theme = str(self._config.get("theme", "system"))
-        for i in range(self._theme_combo.count()):
-            if self._theme_combo.itemData(i) == cur_theme:
-                self._theme_combo.setCurrentIndex(i)
-                break
+        # 外观回填：显示**用户的选择**（配置里的 theme / theme_mode），
+        # 而不是构造时传入的 `theme_name`。
+        #
+        # 两者的区别：
+        #   theme_name  —— 当前**渲染用**的实际明暗（"跟随系统"已被解析成
+        #                  light/dark），只用于画窗口
+        #   config.theme —— 用户的**选择**，可能是 "system"
+        #
+        # 下拉框代表"用户选了什么"，所以必须用后者；否则用户明明选的是
+        # 「跟随系统」，打开欢迎页却显示成「浅色」，等于把他的选择改了。
+        cur_theme = str(self._config.get("theme_mode")
+                        or self._config.get("theme", "system"))
+        _prev = self._loading
+        self._loading = True          # 回填不该触发换肤
+        try:
+            for i in range(self._theme_combo.count()):
+                if self._theme_combo.itemData(i) == cur_theme:
+                    self._theme_combo.setCurrentIndex(i)
+                    break
+        finally:
+            self._loading = _prev
         return box
+
+    def _apply_theme_preview(self):
+        """按外观下拉框的当前选择，**立即**重贴本窗口的样式。
+
+        :param repolish: 是否强制子控件重新解析样式。构造阶段传 False
+            （见 `__init__` 的说明）；用户主动切换时用默认的 True。
+
+        ## 为什么不能只记下选择
+
+        欢迎页的样式在 `__init__` 里贴了一次，之后就再也不动了。
+        下拉框如果只是"记住用户选了什么"，那用户选「深色」时欢迎页
+        自己一动不动——观感就是"切换无效"。
+
+        这里按选中值重新构建主题并重贴 QSS。只作用于**本窗口**，
+        不改任何配置（配置仍然在 `accept()` 时统一提交）。
+
+        「跟随系统」用 `resolve_theme_name()` 解析出真实明暗。
+        """
+        if getattr(self, "_loading", False):
+            return
+        combo = getattr(self, "_theme_combo", None)
+        # 构造早期（还没建下拉框）用构造参数；之后用下拉框当前值
+        if combo is not None:
+            mode = combo.currentData() or self._theme_name
+        else:
+            mode = getattr(self, "_theme_name", "light")
+        try:
+            from ui.theme_manager import build_theme
+            from ui.win11_theme import resolve_theme_name
+
+            real = resolve_theme_name(mode)
+            # ⚠ 用 `build_theme` 而**不是** `surface_theme`。
+            #
+            # `surface_theme()` 会顺带创建 `MaterialComposer`（窗口材质、
+            # 背景图合成、模糊缓存）。欢迎页每构造一次就多一个 composer，
+            # 连续构造多次之后，pynput 的键盘钩子线程会撞上这些半销毁的
+            # Qt 对象，**access violation 直接崩掉整个 pytest 进程**
+            # （实测：独立跑那个测试文件，3 个用例后就崩）。
+            #
+            # 欢迎页本来就不需要窗口材质——它是个一次性向导，纯色 QSS
+            # 就够。`build_theme()` 只构建色板与样式串，不碰任何窗口资源。
+            t = build_theme({"theme_mode": real, "theme": real})
+            ss = t.style_sheet()
+            # `build_theme` 的 QSS 里没有直接给 QDialog 铺底色，
+            # 而 surface_theme 那条路补了。这里显式补一条，
+            # 否则浅色模式下会得到"黑底 + 深字"，完全看不清。
+            ss += "\nQDialog { background: %s; }\n" % t.bg
+            self.setStyleSheet(ss)
+            # ⚠ **不做** `setStyleSheet` 之外任何额外的 polish 操作。
+            #
+            # 曾经加过 `_repolish_children()`（遍历子控件 unpolish/polish），
+            # 想解决"子控件还显示旧配色"的问题。实测后果是**进程崩溃**：
+            # 连续换两次主题就 access violation，栈里是 Qt 内部遍历。
+            #
+            # 欢迎页的控件都是标准 QLabel/QComboBox/按钮，换肤时
+            # Qt 自己会重新 polish 它们，不需要人工干预。
+        except Exception:
+            pass
 
     def _on_import_backup(self):
         """从备份包导入全部数据，并把热键/外观的选择同步到界面上。

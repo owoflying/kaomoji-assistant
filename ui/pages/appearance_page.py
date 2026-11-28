@@ -169,8 +169,11 @@ class AppearancePage(QWidget):
             root.addWidget(section_title("透明度"))
             c = card()
             lay = card_layout(c)
-            self._add_row(lay, "面板不透明度", self._panel_alpha_row())
-            self._hint(lay, "整窗透明度：拉到 100% 完全不透明，"
+            # 标签直接叫「透明度」，不带「面板」二字。
+            # 分区标题已经是「透明度」，重复一遍只是啰嗦；
+            # 而且这个值作用于整个窗口，叫"面板"反而不准确。
+            self._add_row(lay, "透明度", self._panel_alpha_row())
+            self._hint(lay, "拉到 100% 完全不透明，"
                             "拉低会透出桌面和背景图。")
             root.addWidget(c)
 

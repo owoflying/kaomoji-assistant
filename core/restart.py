@@ -31,6 +31,20 @@ def restart_with_update_popup():
         args = [sys.executable] + sys.argv
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    # ⚠ 必须先声明"交接"，再启动新进程。
+    #
+    # 单实例锁（core/single_instance.py）在编译态会拦截多开。这里是
+    # **程序自己重启自己**，新进程起来时旧进程还没退出——不打标记的
+    # 话，新进程会判定"已有实例在运行"而自杀，表现为"模拟升级后
+    # 程序不见了"。
+    try:
+        from core import single_instance
+
+        single_instance.handoff()
+    except Exception:
+        pass
+
     try:
         subprocess.Popen(args, env=env, creationflags=flags)
     except Exception:

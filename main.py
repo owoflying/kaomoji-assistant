@@ -28,6 +28,47 @@ def main():
     install_qt_log_filter()
     install_excepthook()
 
+    # ---- 单实例锁 ----
+    #
+    # ⚠ **必须在创建 QApplication 之前**，且只拦"真正的重复启动"。
+    #
+    # 本项目有三条"自己重启自己"的路径，它们的共同点是**新进程起来时
+    # 旧进程还没退出**：
+    #
+    #     1. UIA 提权    spawn_with_guard
+    #     2. 模拟升级    restart_with_update_popup
+    #     3. 应用更新    updater_install
+    #
+    # 这三处都已在启动新进程前调用 `single_instance.handoff()` 打标记，
+    # 新进程看到宽限期内的标记就放行。**如果哪天新增了重启路径却忘了
+    # 打标记，UIA 提权和更新都会失效**——tests/test_single_instance.py
+    # 里有守卫测试盯着这一点。
+    #
+    # 源码态（非打包）不拦截：并发运行是开发常态。
+    try:
+        from core import single_instance
+
+        ok, why = single_instance.acquire()
+    except Exception as e:
+        append_log("warn", "app", "单实例检查失败（按放行处理）：%r" % (e,))
+        ok, why = True, "error"
+
+    if not ok:
+        # 已经有实例在跑：弹一个提示，问要不要让那个实例显示主面板
+        append_log("info", "app", "检测到已有实例在运行，本进程即将退出。")
+        try:
+            from ui.already_running_dialog import (
+                show_already_running, wake_existing_instance,
+            )
+
+            if show_already_running():
+                wake_existing_instance()
+        except Exception:
+            pass
+        return
+    if why == "handoff":
+        append_log("info", "app", "检测到这是程序自身的重启，接管实例锁。")
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("颜文字输入辅助器")

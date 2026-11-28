@@ -207,8 +207,23 @@ def spawn_with_guard(args=None):
     在命令行里追加一个 `--elevated-by-app` 标记参数，由 `main.py`
     解析后调用 `mark_guarded()`。这样既能防循环，又不需要改动
     ShellExecute 的调用方式。
+
+    ## ⚠ 还要标记"实例交接"
+
+    单实例锁（`core/single_instance.py`）在编译态拦截多开。提权是
+    **启动一个新进程、然后旧进程退出**——新进程起来时旧进程还活着，
+    不标记交接的话新进程会被判定"已有实例在运行"而自杀，
+    **UIA 提权功能直接失效**。
+
+    所以这里启动前必须先 `handoff()`。
     """
     a = list(args if args is not None else sys.argv[1:])
     if "--elevated-by-app" not in a:
         a.append("--elevated-by-app")
+    try:
+        from core import single_instance
+
+        single_instance.handoff()
+    except Exception:
+        pass
     return request_elevation(a)

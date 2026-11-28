@@ -207,6 +207,11 @@ class AppRuntime:
             self._register_config_handlers()
         except Exception as e:
             append_log("error", "config", "配置通道注册失败：%r" % (e,))
+        # 监听"另一个进程请求显示主面板"（单实例锁的配套能力）
+        try:
+            self._install_wake_listener()
+        except Exception as e:
+            append_log("warn", "app", "唤醒监听安装失败：%r" % (e,))
         # 动画开关集中读取（core/anim_settings 缓存配置引用）
         try:
             from core import anim_settings
@@ -1113,6 +1118,59 @@ class AppRuntime:
         self._auto_update_timer.setSingleShot(True)
         self._auto_update_timer.timeout.connect(self._check_update_quietly)
         self._auto_update_timer.start(int(updater.STARTUP_DELAY_SEC * 1000))
+
+    def _install_wake_listener(self):
+        """监听"另一个进程请求显示主面板"。
+
+        ## 场景
+
+        编译态下用户又双击了一次图标 → 新进程发现自己不是唯一实例
+        → 弹「已启动」提示。用户点「打开主面板」时，新进程通过
+        命名事件通知**本进程**（正在运行的那个），本进程把主面板
+        显示出来。
+
+        ## 为什么用定时器轮询而不是 WaitForSingleObject
+
+        后者会阻塞线程，要么占一个工作线程、要么阻塞事件循环。
+        轮询一个事件句柄的开销极小（微秒级），1 秒一次可以忽略不计，
+        换来的是**完全不碰线程模型**——不会重蹈"子线程里造控件"
+        那类问题的覆辙。
+        """
+        self._wake_handle = None
+        try:
+            from core import single_instance
+
+            self._wake_handle = single_instance.create_wake_event()
+        except Exception:
+            self._wake_handle = None
+
+        if not self._wake_handle:
+            return
+
+        self._wake_timer = QTimer(self.app)
+        self._wake_timer.setInterval(1000)
+        self._wake_timer.timeout.connect(self._poll_wake_event)
+        self._wake_timer.start()
+
+    def _poll_wake_event(self):
+        """检查唤醒事件是否被触发；触发了就显示主面板。"""
+        h = getattr(self, "_wake_handle", None)
+        if not h:
+            return
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p,
+                                                     ctypes.c_uint32)
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+            # 0 = 立即返回，不阻塞
+            if kernel32.WaitForSingleObject(h, 0) != 0:
+                return
+            append_log("info", "app", "收到另一个进程的请求，打开主面板。")
+            self.open_unified()
+        except Exception:
+            pass
 
     def _check_update_quietly(self):
         if getattr(self, "updater", None) is None:

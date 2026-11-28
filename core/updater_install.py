@@ -577,6 +577,18 @@ def launch_installer(staging_dir, log=None):
         if not flags:
             # 非 Windows 或旧 Python：退化为 DETACHED
             flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+
+        # ⚠ 更新脚本会把主程序重新拉起来，而那时本进程可能还没退出。
+        # 单实例锁（core/single_instance.py）在编译态会拦截多开——
+        # 不标记交接的话，更新后新进程会被判定"已有实例"而自杀，
+        # 表现就是"更新完程序打不开了"。
+        try:
+            from core import single_instance
+
+            single_instance.handoff()
+        except Exception:
+            pass
+
         subprocess.Popen(
             ["cmd.exe", "/c", script_path],
             cwd=script_dir,

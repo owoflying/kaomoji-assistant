@@ -594,11 +594,28 @@ class WelcomeDialog(QDialog):
         super().accept()
 
 
-def maybe_show(theme_name="light", config=None, force=False):
+def maybe_show(theme_name="light", config=None, force=False, parent=None):
     """按标记决定是否弹欢迎页。
 
+    :param parent: 父窗口（主面板）。传了之后欢迎页会**居中于主窗口**
+        并跟随其最小化状态；不传则居中于屏幕。
     :return: 用户选择的配置 dict（未改动或跳过时为空 dict）；
              没弹（已弹过）返回 None。
+
+    ## 为什么有 `parent` 参数
+
+    调用方 `AppRuntime._maybe_show_welcome()` 一直是这么写的：
+
+        WelcomeDialog.maybe_show(..., parent=self.unified)
+
+    但本函数签名里没有 `parent`，于是每次启动都抛
+    `TypeError: maybe_show() got an unexpected keyword argument 'parent'`，
+    被上层 try 捕获后只留一条 warn 日志——**欢迎页从来没弹出来过**，
+    而用户只会在日志里看到一行不起眼的警告。
+
+    这类"调用方与被调用方签名不一致"的问题在源码里看不出来（都是
+    运行时才炸），所以补参数比删参数更对：欢迎页本来就该以主窗口
+    为父，居中显示才自然。
     """
     from core import version as ver
 
@@ -607,7 +624,7 @@ def maybe_show(theme_name="light", config=None, force=False):
 
     dlg = WelcomeDialog(theme_name=theme_name,
                         version=ver.get_app_version(),
-                        config=config)
+                        config=config, parent=parent)
     accepted = dlg.exec() == QDialog.Accepted
     os.environ.pop("KAOMOJI_FORCE_WELCOME", None)
     if accepted:

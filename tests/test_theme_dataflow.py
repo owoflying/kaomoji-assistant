@@ -574,6 +574,60 @@ def test_config_bus_handler_error_does_not_block_others():
     assert any(not h.ok for _s, h in results)
 
 
+def test_edit_preset_button_always_enabled():
+    """「编辑…」按钮**始终可用**，不该只在「自定义」时可点。
+
+    ## 实测踩到的现象
+
+    用户在高对比度（contrast）预设下发现编辑按钮能点，但点完取消后
+    按钮变灰了——而它本来就应该能点。
+
+    根因是 `_sync_preset_btn()` 写的是：
+
+        setEnabled(currentData() == "custom")
+
+    只有选中「自定义」才可点。但任何预设都可以作为**编辑的起点**
+    （编辑器会用当前预设的色板预填），改完保存才转成「自定义」。
+
+    这个按钮的可用性应当只受"当前界面能不能改外观"约束
+    （由 `_sync_enabled()` 按独立配置状态决定）。
+    """
+    src = _read("ui/pages/appearance_page.py")
+    i = src.find("def _sync_preset_btn")
+    assert i > 0
+    j = src.find("\n    def ", i + 10)
+    body = _strip_comments(src[i:j])
+    assert 'currentData() == "custom"' not in body.replace(" ", ""), (
+        "编辑按钮不该用「当前是否 custom」来决定可用性——\n"
+        "那会让高对比度等预设下按钮变灰，而它本该可点。")
+
+
+def test_theme_editor_cancel_restores_combo_value():
+    """取消主题编辑器后，下拉框要回到**打开前那个预设**。
+
+    ## 实测踩到的现象
+
+    contrast 预设下点编辑 → 取消 → 下拉跳回「经典」而不是高对比度。
+
+    根因：`before = self._ctrl.state().theme_preset` 读的是 controller
+    状态，它只认平铺旧键，可能根本没有 contrast 这个值；
+    `findData` 找不到就退到索引 0（经典）。
+    """
+    src = _read("ui/pages/appearance_page.py")
+    i = src.find("def _open_theme_editor")
+    assert i > 0
+    j = src.find("\n    # ---", i + 10)
+    if j < 0:
+        j = src.find("\n    def ", i + 10)
+    body = _strip_comments(src[i:j])
+
+    assert "_ctrl.state().theme_preset" not in body, (
+        "取消还原时不该读 controller 状态（它不认识主题包里的预设）——\n"
+        "应当直接记下拉框打开前的 currentData()。")
+    assert "preset_combo.currentData()" in body, (
+        "打开编辑器前应当记下下拉框当前值，用于取消时还原。")
+
+
 def test_nested_override_change_is_detected():
     """**核心回归**：改嵌套的 `surface_overrides` 必须能被识别。
 

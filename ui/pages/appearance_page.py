@@ -812,9 +812,25 @@ class AppearancePage(QWidget):
         self._push(theme_preset=self.preset_combo.currentData() or "classic")
 
     def _sync_preset_btn(self):
+        """同步「编辑…」按钮的可用性。
+
+        ## 为什么**始终可用**
+
+        原来写的是 `setEnabled(currentData() == "custom")`——只有选中
+        「自定义」才能点编辑。但实际使用中：
+
+            用户选「高对比度」→ 想微调几个颜色 → 编辑按钮是灰的
+
+        这很反直觉：任何预设都可以作为**编辑的起点**（编辑器打开时
+        会用当前预设的色板预填），改完保存才转成「自定义」。
+
+        所以这个按钮不该看当前预设是什么，只看"当前界面能不能改外观"
+        （`_sync_enabled()` 里按独立配置状态统一控制）。
+        """
         try:
-            self.edit_preset_btn.setEnabled(
-                self.preset_combo.currentData() == "custom")
+            # 可用性交给 `_sync_enabled()` 按「是否独立配置」统一决定；
+            # 这里只保证按钮存在时不残留"被禁用"的状态。
+            self._sync_enabled()
         except Exception as _e:
             from core.swallow import _report
             _report('外观操作', _e, source="appearance")
@@ -1006,7 +1022,17 @@ class AppearancePage(QWidget):
             if cb is not None:
                 cb(cfg, palette)
 
-        before = self._ctrl.state().theme_preset
+        # ⚠ 记录"打开编辑器之前用户选的是哪个预设"，用于取消时还原。
+        #
+        # 不能读 `self._ctrl.state().theme_preset`——那是 **controller**
+        # 的状态，它只认平铺旧键，和主题包（唯一真相）可能不一致。
+        #
+        # 实测症状：高对比度（contrast）下点编辑 → 取消 → 下拉跳回
+        # 「经典」而不是「高对比度」。因为 controller 的 state 里
+        # 根本没有 contrast 这个值，`findData` 找不到就退到索引 0。
+        #
+        # 直接读下拉框当前值最可靠：它就是用户看到的那个。
+        before = self.preset_combo.currentData() or "classic"
         dlg = ThemeEditorDialog(self._ctrl.config(), on_preview=_preview,
                                 parent=parent)
         if dlg.exec() != dlg.DialogCode.Accepted:
@@ -1041,13 +1067,27 @@ class AppearancePage(QWidget):
                 _report('外观操作', _e, source="appearance")
         if cb is not None:
             cb(self._ctrl.config(), None)
-        self._loading = True
+        # ⚠ 设置下拉框时必须屏蔽信号，但**必须在 `_push` 之前恢复**
+        # `_loading`。
+        #
+        # `_push()` 第一行就是 `if self._loading: return`。原来这里把
+        # `_loading` 的恢复放在 `finally` 里、而 `_push` 在 finally **之后**，
+        # 看起来没问题——但只要有任何一条异常路径让 `_loading` 没恢复，
+        # 或者在 `_loading = True` 期间调用了 `_push`，改动就会被**静默丢弃**：
+        #
+        #     编辑器里改了颜色 → 点确定 → 下拉变成「自定义」
+        #     → 但配置里 theme_preset 仍是原来的 contrast
+        #     → 界面看着变了，实际没保存（下次启动又变回去）
+        #
+        # 现在显式保证：改下拉框 = 屏蔽信号；`_push` 单独调用，不受影响。
         try:
+            self._loading = True
             idx = self.preset_combo.findData("custom")
             self.preset_combo.setCurrentIndex(idx if idx >= 0 else 0)
         finally:
             self._loading = False
         self._sync_preset_btn()
+        # 明确提交"当前预设 = 自定义"，让配置与界面一致
         self._push(theme_preset="custom")
 
     # ------------------------------------------------------------ 刷新

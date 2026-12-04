@@ -110,7 +110,29 @@ DEFAULT_CONFIG = {
     "auto_update": True,
     # 插件启用状态表：{"<plugin_id>": True/False}；未出现的插件视为停用
     "plugins_enabled": {},
+    # ---- 主题包（`core/theme_profile` 的存储位置）----
+    #
+    # ⚠ 这两个键**必须**在这里声明，否则 `validate_config` 不认识它们，
+    # 手改 config.json 写错类型会原样流进业务代码。
+    #
+    # 之前它们确实漏了：`theme_profile` 和 `surface_overrides` 全项目
+    # 都在读（`core/theme_profile.py` 整章、`ui/unified_window.py`），
+    # 但 DEFAULT_CONFIG 里没有，于是掉进"未知键→原样保留"那条分支，
+    # 类型校验完全绕过了。
+    #
+    # None 是刻意选的默认值：`migrate_legacy()` 会把 None/空 dict 都当作
+    # "尚未迁移"，从平铺旧键生成完整主题包。用真实 dict 当默认值反而会
+    # 让迁移误判为"已迁移过"。
+    "theme_profile": None,
+    "surface_overrides": None,
+    # ---- 推荐排序（`core/rank_net` / `ui/pages/settings_page`）----
+    "rank_learning": True,
+    "show_reason_tags": True,
 }
+
+#: 允许为 None 的键（默认值是 None 时，`_check_type` 不校验具体类型，
+#: 由各自的消费者做归一化）。列出来是为了让"哪些键故意不校验"可见。
+_NULLABLE_KEYS = frozenset({"theme_profile", "surface_overrides"})
 
 # 处于测试模式的功能项；值为「关闭态默认」。
 #
@@ -188,6 +210,17 @@ def _check_type(key, default, value):
     return isinstance(value, type(default))
 
 
+#: 嵌套结构类配置键 → 期望的顶层类型。
+#:
+#: `_check_type` 只比对面上的类型，看不懂"这个 dict 里面应该装什么"。
+#: 这两个键的默认值是 None（见 `_NULLABLE_KEYS`），所以必须单独校验：
+#: 用户把 `"theme_profile": "dark"` 这种写错的情况，不能放过去。
+_NESTED_CONFIG_TYPES = {
+    "theme_profile": dict,
+    "surface_overrides": dict,
+}
+
+
 def validate_config(raw, defaults=None):
     """按 `DEFAULT_CONFIG` 的类型/枚举/范围校验，返回 (清洗后的 dict, 问题列表)。
 
@@ -212,6 +245,14 @@ def validate_config(raw, defaults=None):
             issues.append(
                 "%s 类型错误（期望 %s，实际 %r），已回退默认 %r"
                 % (key, type(default).__name__, value, default))
+            continue
+        # 嵌套结构：默认值是 None 的键，单独校验「如果给了值，必须是对的类型」
+        nested = _NESTED_CONFIG_TYPES.get(key)
+        if nested is not None and value is not None \
+                and not isinstance(value, nested):
+            issues.append(
+                "%s 类型错误（期望 %s 或 null，实际 %r），已回退默认 %r"
+                % (key, nested.__name__, value, default))
             continue
         choices = _CONFIG_ENUMS.get(key)
         if choices is not None and value not in choices:

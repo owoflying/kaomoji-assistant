@@ -9,7 +9,8 @@ __pycache__/
 *$py.class
 *.pyd
 
-# 运行时用户数据（最近使用 / 收藏 / 自定义颜文字 / 快捷短语 / 插件私有配置，按用户生成）
+# 运行时用户数据（最近使用 / 收藏 / 自定义颜文字 / 快捷短语 / 插件私有配置）。
+# 这些是**使用者本人的记录**，绝不能入库，也绝不能随包分发。
 data/user_state.json
 data/user_kaomoji.json
 data/user_triggers.json
@@ -28,6 +29,11 @@ diag.txt
 .pytest_cache/
 .coverage
 htmlcov/
+# pytest 在仓库根目录留下的临时目录（conftest 把 APPDATA 重定向到 tmp_path）
+pytest-of-*/
+pytest_run*/
+.pytest_tmp*/
+ptrun*/
 
 # 打包产物
 build/
@@ -38,7 +44,7 @@ app.ico
 # 构建期由 build.py 写入的 commit 短哈希（供打包态版本号回退）
 core/_build_version.py
 
-# 插件打包产物（手工打的分发 zip）
+# 插件打包产物（手工打的分享 zip）
 plugins/*.zip
 
 # 编辑器 / IDE
@@ -53,6 +59,9 @@ update_selftest.txt
 # 调试残留
 %LOG%
 
-# 用户学习权重与自定义主题（按用户生成，不随包分发）
+# 用户学习权重与自定义主题（按用户生成，不随包分发）。
+# ⚠ rank_net.json 是**用户数据**：里面存着这台机器上真实选过多少次候选条
+# （`samples`）以及学到的权重。曾经被误当成"推荐网络初始权重"打进发布包，
+# 等于把开发者的使用记录分发给每个用户。详见 build.py 的 FORBIDDEN_DATA。
 data/rank_net.json
 data/user_theme.json

@@ -15,7 +15,7 @@
 ## 30 秒建立认知
 
 ```
-main.py (54 行)  →  AppRuntime (装配层，唯一中枢)
+main.py (214 行) →  AppRuntime (装配层，唯一中枢)
                         ├─ ui/    呈现：unified_window(外壳+导航) / picker_window 候选条 / pages 八页
                         ├─ core/  业务：emotion_monitor 监听 / injector 注入 / plugins 插件 / user_* 数据
                         │               ui_registry 元素寻址 · ui_mutation 修改记录与回滚

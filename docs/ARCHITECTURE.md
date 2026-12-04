@@ -35,7 +35,7 @@
 ## 3. 分层
 
 ```
-main.py            入口薄壳（54 行）：装日志钩子 → QApplication → AppRuntime
+main.py            入口薄壳（214 行）：装日志钩子 → QApplication → AppRuntime
       │
 app_runtime.py     ★ 装配层：组件创建、信号接线、配置应用、注入编排、托盘
       │
@@ -43,8 +43,8 @@ app_runtime.py     ★ 装配层：组件创建、信号接线、配置应用、
       │            依赖方向只能是 ui → core
       │
       ├─ core/     业务层：emotion_monitor、injector、plugins、hotkey、user_*
-      │            Qt 只出现在少数文件（plugins/hotkey 的 QObject 信号）
       │            ⚠ 不 import ui.*（由 tests/test_plugins.py 强制）
+      │            ⚠ 但 core/ **并非**「无 Qt」——见下方 §3.2 的真实情况
       │
       ├─ 平台抽象   core/win_utils、core/uia_text、core/uia_elevation
       │            所有 ctypes/COM 收敛于此，上层只见普通函数
@@ -52,6 +52,43 @@ app_runtime.py     ★ 装配层：组件创建、信号接线、配置应用、
       └─ 基础层     core/runtime（路径）、config_store、applog、version
                    无 Qt 依赖、可无界面单测
 ```
+
+### 3.2 分层边界的**真实**情况（别再照着理想图写代码）
+
+上面那张图有一半是理想。实测（`grep` 全仓 import）结果：
+
+| 说法 | 真实情况 |
+|------|---------|
+| `core/` 不 import `ui/` | ✅ **成立**。`tests/test_plugins.py::test_core_does_not_import_ui` 静态扫描盯着 |
+| `core/` 只少量碰 Qt | ❌ **不成立**。`user_state` / `kaomoji_data` / `user_triggers` / `plugins` / `hotkey` / `crash_guard` / `theme_*` 全都在 import PySide6 |
+| 基础层无 Qt 依赖 | ✅ 只有 `runtime` / `config_store` / `version` / `theme_fields` / `surface_spec` 真正无 Qt |
+
+**真正遵守「core 不依赖 Qt」的只有 5 个文件。** 之所以能保持可测，
+是因为其余模块用的是 `QtCore`（`QObject`/`Signal`/`QTimer`）而不是 `QtWidgets`，
+离屏模式下也不需要显示器。
+
+> `config_store` 里那句「配置层刻意不依赖 Qt，不能 import applog（它依赖 PySide6）」
+> 是这条边界**唯一一次被严格执行**的地方——它手写了 `logging.getLogger`。
+>
+> 换句话说：这条规则不是全线成立，而是**被遵守的那几处恰好是最底层的几处**。
+
+### 3.3 `unified_window.py` 的拆分现状
+
+文档里长期写着「从 1172 行降到约 500 行」。实测：
+
+```
+ui/unified_window.py    1491 行
+ui/picker_window.py     1024 行
+ui/win11_theme.py        987 行
+core/plugins.py          983 行
+app_runtime.py          2446 行
+```
+
+拆分**确实发生过**（`frameless_shell` / `unified_nav` / `pages/*` 都被分出去了），
+但主窗口本身之后又长回来，而且远超拆分前。`app_runtime.py` 更是从 649 行长到 2446 行。
+
+这些数字没人维护。**写文档时不要凭印象写行数**，跑一下
+`find . -name "*.py" -not -path "./.venv/*" | xargs wc -l | sort -n` 再写。
 
 ### 3.1 `ui/` 内部再分层
 
@@ -310,7 +347,7 @@ HashWorker(QThread)  下载后 SHA-256 校验
 ## 9. 测试
 
 ```bat
-.venv\Scripts\python.exe -m pytest tests -q      :: 530 个用例（529 通过 / 1 跳过），约 3 分钟
+.venv\Scripts\python.exe -m pytest tests -q      :: 698 个用例，约 2.5 分钟
 ```
 
 - 全部走 `QT_QPA_PLATFORM=offscreen`，无需显示器；
@@ -321,10 +358,16 @@ HashWorker(QThread)  下载后 SHA-256 校验
   **正面示例插件含时序重放**（`test_ui_tweaks_example.py`）、
   **游离顶层窗口回归**（`test_stray_windows.py`）。
 
-> ⚠ 测试必须覆盖**真实事件循环**。历史上出现过"9 个用例全绿、真机却看不到卡片"——
+> ⚠ 测试必须覆盖**真实事件循环**。历史上出现过"9 项断言全绿、真机却看不到卡片"——
 > 因为那些断言只查构造期状态，而撤销锚点页引发的连锁销毁要等 `processEvents()`
 > 之后才发生。现在 `test_ui_api.py` 与 `test_home_greeting_plugin.py` 都会
 > 显式 `processEvents()` 并走 `show()` 路径。
+
+> ⚠ `test_updater_rollback_real.py` 会**真的执行替换批处理**（复制 notepad.exe、
+> 起子进程、轮询进程退出）。它依赖两件事：系统 `%TEMP%` 可写、
+> Python 进程能往子进程可见的位置写文件。在受限沙箱里这两条不成立时
+> 会稳定失败 2 项——那是环境限制，不是代码缺陷。判断方法：
+> 单独看 `read_update_log()` 是否为空、日志目录是否存在。
 
 ---
 

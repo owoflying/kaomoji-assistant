@@ -2,7 +2,7 @@
 
 > 颜文字输入辅助器 · Win11 风格常驻托盘工具
 > 技术栈：Python 3.10+ + PySide6 + pynput + Win32/COM (ctypes)
-> 规模：约 121 个 Python 文件 / 约 36k 行（core 11.9k · ui 11.2k · tests 7.6k · tools 2.8k · 装配层 1.6k · plugins 0.8k）
+> 规模：**171 个 Python 文件 / 约 56.5k 行**（core 16.6k · ui 21.5k · tests 11.5k · tools 3.0k · 装配层+构建 3.0k · plugins 0.8k）
 > 本文档基于当前代码实测梳理。**设计说明**见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)，
 > **踩坑手册**见 [`docs/PITFALLS.md`](docs/PITFALLS.md)（本文已被拆分，定位是"现状梳理"）。
 
@@ -38,8 +38,8 @@
 
 ```
 kaomoji-assistant/
-├── main.py                    # 入口薄壳（54 行）
-├── app_runtime.py             # ★ 装配层 AppRuntime：唯二的中枢（649 行）
+├── main.py                    # 入口薄壳（214 行）
+├── app_runtime.py             # ★ 装配层 AppRuntime：唯一中枢（2446 行）
 ├── config.json                # 运行时本地配置（不入 git）
 ├── build.py / build.bat       # PyInstaller 打包脚本（onedir + 版本烘焙）
 ├── KaomojiAssistant.spec      # PyInstaller spec
@@ -77,10 +77,10 @@ kaomoji-assistant/
 ├── ui/                        # 呈现层（≈7.4k 行）
 │   ├── frameless_shell.py     #   ★ 无边框窗口机械逻辑（圆角/缩放/最大化/状态保持）
 │   ├── unified_nav.py         #   ★ 侧边栏导航与页面栈调度、开发者页/插件页增删
-│   ├── unified_window.py      #   ★ 统一主面板组装层（559 行，原 1172 行）
-│   ├── picker_window.py       #   ★ 悬浮候选条（794 行）
+│   ├── unified_window.py      #   ★ 统一主面板组装层（1491 行）
+│   ├── picker_window.py       #   ★ 悬浮候选条（1024 行）
 │   ├── plugin_ui_hooks.py     #   ★ ui_hooks 协议的真实实现（build_ui_hooks）
-│   ├── win11_theme.py         #   ★ 主题令牌 + 全局 QSS（534 行）
+│   ├── win11_theme.py         #   ★ 主题令牌 + 全局 QSS（987 行）
 │   ├── win_style.py           #   DWM 背景模糊 / 深色标题栏
 │   ├── frameless_panel.py     #   无边框窗口共用笔法（阴影+基底+渐变+描边）
 │   ├── animated_stack.py      #   页面切换动画栈（只做位移，不做透明度）
@@ -110,7 +110,7 @@ kaomoji-assistant/
 │   ├── example_kaomoji/       #   API v2 全能力演示插件
 │   └── startup_notice/        #   启动提示示例插件
 │
-├── tests/                     # ★ pytest 离屏用例（530 个，约 3 分钟）
+├── tests/                     # ★ pytest 离屏用例（698 个，约 2.5 分钟）
 │   ├── conftest.py            #   把 APPDATA 重定向到临时目录，绝不写工作区
 │   ├── test_config_store.py   #   类型/枚举/范围校验 + 测试功能门禁
 │   ├── test_plugins.py        #   插件生命周期、异常隔离、分层不变式
@@ -548,7 +548,7 @@ build.py
 
 | 维度 | 体现 |
 |------|------|
-| **入口极薄** | `main.py` 54 行只做装配交接；曾有 429 行 `main()` 装 40+ 个闭包与局部变量（漏写一个 `global` 就让后续初始化整段被跳过），重构为 `AppRuntime` 类后每个环节单独可测 |
+| **入口极薄** | `main.py` 214 行只做装配交接（含 `--diag` / `--selftest-update` 两个自检入口）；曾有 429 行 `main()` 装 40+ 个闭包与局部变量（漏写一个 `global` 就让后续初始化整段被跳过），重构为 `AppRuntime` 类后每个环节单独可测 |
 | **单向数据流** | 配置只有 `apply_settings` 一个落盘口，注入只有 `on_selected` 一个出口，版本只有 `get_app_version` 一个来源 |
 | **平台层收敛** | 所有 ctypes/COM 集中在 `win_utils` / `uia_text` / `uia_elevation` 三个文件，上层写的是普通函数调用 |
 | **页面横向解耦** | 7 个业务页互不 import，只经信号；主题广播用 `hasattr` 遍历而非硬编码列表 |
@@ -556,7 +556,7 @@ build.py
 | **插件权限边界清晰** | manager 只登记不持 widget、异常全隔离、路径前缀校验、数据不落盘 |
 | **踩坑知识沉淀** | `docs/PITFALLS.md` 记录 19 类根因（ctypes 常量、QSS 级联、亚克力 alpha 语义、线程复活、插件生命周期…）+ 症状索引表 + 提交前自检清单 |
 | **分层可被强制执行** | `tests/test_plugins.py::test_core_does_not_import_ui` 静态扫描 `core/`，任何人加回反向依赖都会立刻失败 |
-| **测试隔离** | `tests/conftest.py` 把 `APPDATA` 重定向到临时目录；530 个用例跑完后工作区零污染 |
+| **测试隔离** | `tests/conftest.py` 把 `APPDATA` 重定向到临时目录；698 个用例跑完后工作区零污染 |
 
 ---
 
@@ -567,18 +567,18 @@ build.py
 | # | 原问题 | 修复方式 | 守护 |
 |---|--------|---------|------|
 | 1 | `core → ui` 反向依赖（`plugins.py` import `ui.plugin_dialog`/`ui.win11_theme`） | 新增 `core/ui_hooks.py` 声明协议（`UiHooks`/`NullUiHooks`），`ui/plugin_ui_hooks.py` 提供实现，`app_runtime` 注入 | `test_core_does_not_import_ui` 静态扫描 + `test_null_ui_hooks_degrade_gracefully` |
-| 2 | `unified_window.py` 1172 行、职责过多 | 拆出 `ui/frameless_shell.py`（窗口机械）与 `ui/unified_nav.py`（导航调度），原文件降至 559 行 | `test_unified_window.py` 覆盖拆分边界 |
+| 2 | `unified_window.py` 1172 行、职责过多 | 拆出 `ui/frameless_shell.py`（窗口机械）与 `ui/unified_nav.py`（导航调度），**后因功能增长又回到 1491 行** | `test_unified_window.py` 覆盖拆分边界 |
 | 3 | 插件回调无保护，卡界面难定位 | `PluginManager._timed_call` 对超 50ms 的回调记 warn（带插件 id 与耗时） | `test_slow_transform_emits_warning` |
-| 4 | 无 `tests/` 目录 | 建 `tests/` 离屏用例体系（现已 530 个，覆盖配置/插件/情绪/数据/窗口） | 本身即守护 |
+| 4 | 无 `tests/` 目录 | 建 `tests/` 离屏用例体系（现已 698 个，覆盖配置/插件/情绪/数据/窗口） | 本身即守护 |
 | 5 | 文档设计与经验混杂（49 KB 单文件） | 拆为 `docs/ARCHITECTURE.md`（设计）+ `docs/PITFALLS.md`（踩坑）+ 根 `ARCHITECTURE.md`（索引） | — |
-| 6 | 配置无 schema 校验 | `config_store.validate_config()` 校验类型/枚举/范围并回退默认；未依赖默认值的键保留；数值项拒绝 bool | `test_config_store.py`（15 个用例） |
+| 6 | 配置无 schema 校验 | `config_store.validate_config()` 校验类型/枚举/范围并回退默认；未依赖默认值的键保留；数值项拒绝 bool | `test_config_store.py`（15 项断言） |
 | 7 | 缺 `.gitattributes` | 新增：仓库存 LF、`.bat` 用 CRLF、二进制文件禁止转换 | — |
 
 ## 12. 仍可改进
 
 | # | 问题 | 建议 |
 |---|------|------|
-| 1 | `plugins.py` 仍有 842 行、`picker_window.py` 794 行 | `plugins.py` 可再拆 `plugin_manifest` / `plugin_api` / `plugin_manager`；`picker_window` 可拆出定位与状态机 |
+| 1 | `plugins.py` 983 行、`picker_window.py` 1024 行 | `plugins.py` 可再拆 `plugin_manifest` / `plugin_api` / `plugin_manager`；`picker_window` 可拆出定位与状态机 |
 | 2 | `win_utils.py` 557 行 | 按"热键解析 / 焦点控件 / 键盘布局"三块拆 |
 | 3 | 插件回调只有耗时告警、无硬超时 | 劣质插件仍可卡住界面（信任模型取舍）；UI 扩展可在 `setup` 上加看门狗 |
 | 4 | 无 CI | 建议 GitHub Actions（Windows runner + offscreen 即可跑 `pytest`） |
@@ -590,7 +590,7 @@ build.py
 
 ```
 1. README.md                    看它到底做什么
-2. main.py（54 行）              看入口多薄
+2. main.py（214 行）             看入口多薄，含两个自检模式
 3. app_runtime.py 的 _build()    看装配顺序，这是全项目的骨架
 4. app_runtime.on_selected()    看注入出口的 7 个步骤
 5. core/emotion_monitor.py      看"打字→命中"的完整链路与三重保险
@@ -598,7 +598,7 @@ build.py
    _present / show_for_emotion  看候选条如何弹出与定位
 7. core/config_store.py         看配置与测试门控
 8. core/plugins.py 头部文档      看插件 API 全貌
-9. ui/unified_window.py         看外壳如何与导航/页面组合（559 行）
+9. ui/unified_window.py         看外壳如何与导航/页面组合（1491 行）
 10. ui/frameless_shell.py       看无边框窗口的 Win32 机械逻辑
 11. ui/unified_nav.py           看页面增删与栈调度
 ```

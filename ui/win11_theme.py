@@ -837,6 +837,22 @@ class Theme:
             color: {t.text};
             background: transparent;
         }}
+        /* 单行输入对话框：QInputDialog 同样是**独立顶层窗口**，
+           主窗口 QSS 传不过去。主题市场用它做「重命名主题」，
+           不补这条的话深色主题下会弹出白底浅字的框。 */
+        QInputDialog {{
+            background: {t.bg};
+        }}
+        QInputDialog QLabel,
+        QInputDialog QLineEdit {{
+            color: {t.text};
+        }}
+        QInputDialog QLineEdit {{
+            background: {t.card};
+            border: 1px solid {t.card_border};
+            border-radius: 4px;
+            padding: 4px 8px;
+        }}
         /* 对话框按钮组与堆叠容器：透明即可，让内部控件自己上色 */
         QDialogButtonBox {{
             background: transparent;

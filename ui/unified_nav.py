@@ -47,6 +47,9 @@ class NavController:
         # 外观单独成页：主题/透明度/背景材质都是高频调整项，
         # 挤在设置页里一屏放不下（详见 ui/pages/appearance_page.py）。
         ("appearance", "外观",     "flash"),
+        # 主题市场紧跟在外观后面：它管的是"收集与分享主题包"，
+        # 和外观页的"调当前主题"是相邻的两件事。
+        ("themes",     "主题市场", "library"),
         ("settings",   "设置",     "settings"),
         ("about",      "关于",     "about"),
     )

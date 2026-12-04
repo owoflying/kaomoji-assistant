@@ -505,6 +505,24 @@ class UnifiedSettingsWindow(FramelessShell):
             page.refresh_from_controller()
             return page
 
+        def _themes_page():
+            """主题市场页。
+
+            「应用」按钮的语义：把选中的主题设为当前 `theme_preset`。
+
+                内置主题（classic/midnight/…）→ 直接切 preset
+                自定义主题                    → 先把它写成当前 custom
+                                                 色板，再切到 custom
+
+            后者沿用既有的 custom 机制，不新增配置项。
+            """
+            from ui.theme_market import ThemeMarketPage
+
+            page = ThemeMarketPage(
+                self.config, self.theme,
+                on_apply=self._apply_market_theme)
+            return page
+
         self._lazy_factories = {
             "library": lambda: LibraryPage(self.data, state=self.state),
             "custom": lambda: CustomKaomojiPage(self.user_kao, self.theme),
@@ -514,6 +532,7 @@ class UnifiedSettingsWindow(FramelessShell):
                                          self.theme.name),
             "settings": _settings_page,
             "appearance": _appearance_page,
+            "themes": _themes_page,
             "about": lambda: AboutPage(self.config, self.state,
                                        self.save_config, self.open_log),
         }
@@ -1047,6 +1066,74 @@ class UnifiedSettingsWindow(FramelessShell):
         """
         try:
             self.config_applied.emit(dict(new_cfg or self.config))
+        except Exception:
+            pass
+
+    def _apply_market_theme(self, preset_id):
+        """主题市场点「应用」：切换当前主题。
+
+        :param preset_id: 内置预设 id（如 "midnight"），或 "custom"
+
+        ## 自定义主题怎么应用
+
+        `custom` 这个预设的色板来自磁盘上的用户主题。所以应用一套自定义
+        主题 = **把它的色板写成"当前自定义主题"**，再切到 custom。
+
+        这两步谁先谁后很重要：必须先写盘、再切 preset，否则切过去时
+        读到的还是上一套色板，界面会闪一下旧配色。
+        """
+        try:
+            if preset_id and preset_id != "custom":
+                # 内置主题：只改 preset
+                self._appearance_set_preset(preset_id)
+                return True
+            # custom：市场那边已经把色板写进库了，这里把它设为"当前"
+            self._appearance_set_preset("custom")
+            return True
+        except Exception:
+            return False
+
+    def _appearance_set_preset(self, preset_id):
+        """把 `theme_preset` 应用到配置并重绘（走精确配置通道）。
+
+        ## ⚠ 必须写进主题包，不能只写顶层键
+
+        `core/theme_profile.get_profile()` 会**忽略**顶层的
+        `config["theme_preset"]`——它以 `theme_profile` 字典为唯一真相
+        （见该模块的说明）。只写顶层键的结果是：
+
+            config["theme_preset"] = "midnight"      ← 看着改了
+            get_profile(cfg)["theme_preset"] == 旧值  ← 实际没改
+            → 界面纹丝不动
+
+        所以这里用 `set_profile()` 写入主题包，再交给配置通道去落盘+重绘。
+        """
+        from core.theme_profile import get_profile, set_profile
+
+        prof = get_profile(self.config)
+        prof["theme_preset"] = str(preset_id or "classic")
+        target = dict(self.config)
+        set_profile(target, prof)
+        delta = {"theme_profile": target.get("theme_profile"),
+                 "theme_preset": target.get("theme_preset")}
+
+        try:
+            from core import config_bus as CB
+
+            scopes = [CB.THEME, CB.SURFACE]
+            rt = getattr(self, "runtime", None) or getattr(
+                self, "_runtime", None)
+            fn = getattr(rt, "apply_config_change", None)
+            if callable(fn):
+                fn(delta, scopes=scopes, surface="main")
+                return
+        except Exception:
+            pass
+        # 退化：老路径
+        try:
+            merged = dict(self.config)
+            merged.update(delta)
+            self.config_applied.emit(merged)
         except Exception:
             pass
 

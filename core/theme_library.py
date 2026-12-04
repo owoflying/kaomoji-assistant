@@ -48,11 +48,24 @@ MAX_THEMES = 200
 #: 主题包格式版本
 PACKAGE_VERSION = 1
 
-#: 一个主题包里**必须有**的字段（其余颜色由 theme_presets 派生）
+#: 一个主题包里**必须有**的字段。
+#:
+#: ⚠ `accent`（强调色）**故意不在这里**。
+#:
+#: 强调色在本程序里是**独立设置**的（外观页有「强调色：预设 / 跟随系统 /
+#: 自定义」），主题编辑器根本不让它编辑——`ThemeEditorDialog.result_data()`
+#: 产出的就只有 7 个键。
+#:
+#: 之前把 accent 也算成"必需"，后果是：用户在主题市场点「新建」、
+#: 什么都不改直接确定 → 提示"缺少必需的颜色项"，而且对话框已经关了，
+#: 想改都没地方改。
 REQUIRED_KEYS = (
-    "bg", "card", "card_border", "text", "text_secondary", "accent",
+    "bg", "card", "card_border", "text", "text_secondary",
     "window_tint", "content_surface",
 )
+
+#: 可选字段：有就用，没有就从预设派生
+OPTIONAL_KEYS = ("accent",)
 
 #: 允许出现在主题包里的可选元信息
 META_KEYS = ("name", "author", "description", "homepage", "version")
@@ -87,11 +100,21 @@ def make_theme_id():
 
 
 def _clean_color_map(src):
-    """取出一份合法的颜色映射（只保留认识的键 + 合法颜色字符串）。"""
+    """取出一份合法的颜色映射。
+
+    * 必需键必须齐全，缺任何一个就判为不合法（返回空字典）
+    * 可选键（强调色）有就带上，没有也没关系
+    """
     if not isinstance(src, dict):
         return {}
     out = {}
     for k in REQUIRED_KEYS:
+        v = src.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()
+    if len(out) != len(REQUIRED_KEYS):
+        return {}            # 必需色不全
+    for k in OPTIONAL_KEYS:
         v = src.get(k)
         if isinstance(v, str) and v.strip():
             out[k] = v.strip()
@@ -136,7 +159,7 @@ def normalize_package(data, *, keep_id=True):
     got = False
     for mode in ("light", "dark"):
         cm = _clean_color_map(data.get(mode))
-        if len(cm) == len(REQUIRED_KEYS):
+        if cm:
             out[mode] = cm
             got = True
     if not got:

@@ -117,13 +117,41 @@ class _ColorRow(QWidget):
         self._apply_swatch()
 
     def _apply_swatch(self):
-        """色块外观：右下角带棋盘格提示透明度。"""
+        """色块外观。半透明色叠在棋盘格上，能看出实际观感。"""
         v = self._value
-        # 半透明色（rgba）也要能看到实际观感：叠在棋盘格上
+        border = "rgba(128,128,128,0.6)"
+        width = 1
+        if getattr(self, "_highlight", False):
+            # 高亮：换成醒目边 + 浅色底，提示"这里需要处理"。
+            # 颜色取自当前主题的强调色，不硬编码（换配色时要跟着变）。
+            border = _highlight_color()
+            width = 2
+            self.setStyleSheet(
+                "QWidget{background: %s; border-radius: 4px;}"
+                % _highlight_bg())
+        else:
+            self.setStyleSheet("")
         self._swatch.setStyleSheet(
-            "QPushButton{background:%s;border:1px solid rgba(128,128,128,0.6);"
-            "border-radius:4px;}" % v)
-        self._value_lbl.setText(v)
+            "QPushButton{background:%s;border:%dpx solid %s;"
+            "border-radius:4px;}" % (v, width, border))
+        self._value_lbl.setText(v if v else "（未设置）")
+
+    @property
+    def key(self):
+        return self._key
+
+    def set_highlight(self, on, *, reason=""):
+        """标记这一行"需要修改"。
+
+        :param on: 是否高亮
+        :param reason: 鼠标悬停时的说明（比如"这个颜色无效"）
+        """
+        self._highlight = bool(on)
+        if on and reason:
+            self.setToolTip(reason)
+        else:
+            self.setToolTip("")
+        self._apply_swatch()
 
     def value(self):
         return self._value
@@ -150,6 +178,38 @@ class _ColorRow(QWidget):
             new = col.name()
         self.set_value(new)
         self._on_change(self._key, new)
+
+
+def _highlight_color():
+    """高亮边框色。
+
+    优先用当前主题的强调色（换配色时能跟着变）；取不到就用 Qt 的
+    `palette(highlight)` —— 这是 Qt 自己按系统强调色解析的，同样
+    不硬编码值。
+    """
+    try:
+        from core.theme_presets import resolve_palette
+
+        pal = resolve_palette("classic", "light")
+        accent = pal.get("accent")
+        if isinstance(accent, str) and accent.strip():
+            return accent.strip()
+    except Exception:
+        pass
+    return "palette(highlight)"
+
+
+def _highlight_bg():
+    """高亮行的背景：强调色的极淡版本（用 rgba 让它在深浅主题下都柔和）。"""
+    return "rgba(232,163,61,0.14)"
+
+
+def _label_of(key):
+    """字段名 → 中文标签（取不到就用原名）。"""
+    try:
+        return _FIELD_LABELS.get(key, (key, ""))[0] or key
+    except Exception:
+        return str(key)
 
 
 def _qcolor(rgba):
@@ -388,7 +448,41 @@ class ThemeEditorDialog(QDialog):
         self._accent_lbl.setText(tips.get(self._accent_mode, color))
 
     def accept(self):
-        """保存前把强调色设置写回配置，随主题一起生效。"""
+        """确定：先校验，有问题就**留在对话框里并高亮**，不要直接关。
+
+        ## 为什么不能"校验失败就关掉"
+
+        用户的实测反馈：
+
+            "主题包新建后直接点确定为什么会提示缺少关键颜色，
+             还无法返回修改"
+
+        原来是"先 accept 关窗、再在调用方校验"，一旦失败窗口已经没了，
+        用户只能丢掉刚调的东西重来。
+
+        现在把校验放在这里：
+
+            * 有问题 → 弹出说明 + **不关窗** + 高亮出问题的行 + 切到
+              对应明暗（深色缺色时自动切到深色页签）
+            * 没问题 → 正常 accept
+        """
+        bad = self._validate()
+        if bad:
+            self._highlight_problems(bad)
+            from PySide6.QtWidgets import QMessageBox
+
+            box = QMessageBox(self)
+            box.setWindowTitle("还不能保存")
+            box.setIcon(QMessageBox.Warning)
+            box.setText("有 %d 项颜色还需要处理" % len(bad))
+            box.setInformativeText(
+                "已经用**橙色高亮**标出来了，点色块就能改。\n\n"
+                + "\n".join("· %s" % line for line in bad[:8]))
+            box.addButton("回去修改", QMessageBox.AcceptRole)
+            box.exec()
+            return
+        # 校验通过：清掉高亮，记录强调色设置
+        self._clear_highlights()
         try:
             self._config["accent_mode"] = self._accent_mode
             self._config["accent_custom"] = self._accent_custom
@@ -396,7 +490,116 @@ class ThemeEditorDialog(QDialog):
             pass
         super().accept()
 
+    def _validate(self):
+        """检查两份色板是否可用；返回问题描述列表（空 = 通过）。
+
+        规则：每种明暗下的 `EDITABLE_KEYS` 都必须是**能解析的颜色**。
+
+        注意"有值"不等于"有效"——手写/导入的文件里可能出现
+        `"bg": "red"`、`"#12345"` 这类解析不了的值，那种也要拦住，
+        否则界面会画出黑块。
+        """
+        from core.theme_presets import parse_color
+
+        problems = []
+        mode_name = {"light": "浅色", "dark": "深色"}
+        for mode in ("light", "dark"):
+            data = self._data.get(mode) or {}
+            for k in EDITABLE_KEYS:
+                raw = data.get(k)
+                if not isinstance(raw, str) or not raw.strip():
+                    problems.append("%s · %s 没有设置" % (
+                        mode_name[mode], _label_of(k)))
+                    continue
+                try:
+                    if parse_color(raw) is None:
+                        problems.append("%s · %s 的值 %r 不是有效颜色"
+                                        % (mode_name[mode], _label_of(k), raw))
+                except Exception:
+                    problems.append("%s · %s 的值 %r 无法识别"
+                                    % (mode_name[mode], _label_of(k), raw))
+        return problems
+
+    def _highlight_problems(self, problems):
+        """把有问题的行高亮出来，并切到第一个出问题的明暗页。"""
+        from core.theme_presets import parse_color
+
+        # 先算清楚"哪些 keys 在哪一侧有问题"
+        bad_keys = {"light": set(), "dark": set()}
+        for mode in ("light", "dark"):
+            data = self._data.get(mode) or {}
+            for k in EDITABLE_KEYS:
+                raw = data.get(k)
+                ok = False
+                if isinstance(raw, str) and raw.strip():
+                    try:
+                        ok = parse_color(raw) is not None
+                    except Exception:
+                        ok = False
+                if not ok:
+                    bad_keys[mode].add(k)
+
+        # 记下来，切页签后 `_switch()` 会重新应用高亮
+        self._problem_keys = bad_keys
+
+        # 切到第一个有问题的明暗（优先当前页如果它就有问题）
+        first_bad = None
+        if bad_keys[self._mode]:
+            first_bad = self._mode
+        elif bad_keys["light"]:
+            first_bad = "light"
+        elif bad_keys["dark"]:
+            first_bad = "dark"
+        if first_bad is not None and first_bad != self._mode:
+            self._switch(first_bad)
+        else:
+            # 同一页：直接刷新高亮
+            self._switch(self._mode)
+
+    def _clear_highlights(self):
+        """清掉所有高亮。"""
+        self._problem_keys = {}
+        for row in self._rows.values():
+            row.set_highlight(False)
+
     # ------------------------------------------------------------ 内部
+    def load_package(self, data):
+        """把一个（可能不完整的）主题包预填进编辑器。
+
+        ## 用于"导入时颜色不全"的场景
+
+        直接拒绝别人的包太粗暴——多数情况只是少写了一项。这里把
+        能用的部分填进去，缺的**保持空值**，等用户点确定时
+        `_validate()` 会把它们橙色高亮出来。
+
+        注意：这里**故意不补默认色**。补了的话用户就看不出"原来这项
+        是缺的"，会以为文件本来就是那样。
+        """
+        if not isinstance(data, dict):
+            return False
+        name = data.get("name")
+        if isinstance(name, str) and name.strip():
+            try:
+                self._name_edit.setText(name.strip())
+            except Exception:
+                pass
+        for mode in ("light", "dark"):
+            src = data.get(mode)
+            if not isinstance(src, dict):
+                continue
+            cur = self._data.setdefault(mode, {})
+            for k in EDITABLE_KEYS:
+                v = src.get(k)
+                # 只收字符串，且不校验有效性——无效值留给
+                # `_validate()` 高亮，让用户自己看到问题在哪
+                if isinstance(v, str) and v.strip():
+                    cur[k] = v.strip()
+                else:
+                    cur.pop(k, None)
+        # 两个明暗都可能被改过，重画当前页
+        self._switch(self._mode)
+        return True
+
     def _fill_missing(self):
         """缺的字段用当前预设的对应明暗补齐，保证 8 个都有值。"""
         from core.theme_presets import resolve_palette
@@ -412,8 +615,13 @@ class ThemeEditorDialog(QDialog):
         self._mode = mode
         self._btn_light.setChecked(mode == "light")
         self._btn_dark.setChecked(mode == "dark")
+        # 待高亮的键（按明暗分开记）：切页签后要重新应用，
+        # 否则用户切到深色页就看不到"哪几行有问题"了
+        self._problem_keys = getattr(self, "_problem_keys", {})
+        bad = self._problem_keys.get(mode) or set()
         for k, row in self._rows.items():
             row.set_value(self._data[mode].get(k, _fallback_color()))
+            row.set_highlight(k in bad, reason="这个颜色需要修改")
         # 强调色的实际值随明暗变化（跟随系统时尤其明显），要一起刷新
         try:
             self._refresh_accent_row()

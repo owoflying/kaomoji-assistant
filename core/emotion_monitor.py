@@ -280,6 +280,29 @@ class EmotionMonitor(QObject):
             stop_evt.wait(self._dwell_gap)
 
     # ---------- 情绪判定 ----------
+    def _emit_safe(self, signal, *args):
+        """安全 emit：底层 C++ 对象已销毁时静默跳过。
+
+        ## 为什么需要
+
+        监听器跑在**后台线程**（pynput）。主窗口关掉、`EmotionMonitor`
+        被回收之后，那个线程可能还在处理最后几帧输入，于是：
+
+            RuntimeError: Signal source has been deleted
+
+        实测后果是整个 pytest 进程 access violation 崩掉（不只是这条
+        测试失败）。生产环境下则表现为"关窗口时偶尔闪退"。
+
+        Qt 的信号对象被删除后再 emit 就是这个报错，且**无法预先判断**
+        （`sip.isdeleted` 并非所有情况都可靠），所以只能 try。
+        这不是掩盖问题——监听器本来就该在被回收后安静下来。
+        """
+        try:
+            signal.emit(*args)
+            return True
+        except RuntimeError:
+            return False
+
     def _evaluate(self, text):
         self.last_text = text
         tail = text[-self._scan_tail:]
@@ -290,13 +313,14 @@ class EmotionMonitor(QObject):
                 out = m["output"]
                 with self._lock:
                     if self._trigger_locked == out:
-                        self.diagnostic.emit("触发词已锁定，跳过重复弹出：%s" % out)
+                        self._emit_safe(self.diagnostic, "触发词已锁定，跳过重复弹出：%s" % out)
                         self.last_suppress = "触发词已锁定：%s" % out
                         return      # 同一个输出刚弹过，不重复打扰
                     self._trigger_locked = out
                     self._locked = None   # 触发片段不兼带情绪弹出
                 self.last_trigger = out
-                self.trigger_detected.emit(
+                self._emit_safe(
+                    self.trigger_detected,
                     out, m["trigger"], m["delete_trigger"])
                 return
             else:
@@ -311,13 +335,13 @@ class EmotionMonitor(QObject):
             # 扫描窗口里已经没有任何情绪词 -> 解锁，下次命中可以重新弹
             with self._lock:
                 if self._locked is not None:
-                    self.diagnostic.emit("扫描窗口无情绪词，已解锁情绪")
+                    self._emit_safe(self.diagnostic, "扫描窗口无情绪词，已解锁情绪")
                 self._locked = None
             return
         emotion = hit[0]
         with self._lock:
             if emotion == self._locked:
-                self.diagnostic.emit("情绪已锁定，跳过重复弹出：%s" % emotion)
+                self._emit_safe(self.diagnostic, "情绪已锁定，跳过重复弹出：%s" % emotion)
                 self.last_suppress = "情绪已锁定：%s" % emotion
                 return          # 这个情绪刚弹过且还挂在尾部，不重复打扰
             self._locked = emotion
@@ -325,4 +349,4 @@ class EmotionMonitor(QObject):
         # 直接 emit：跨线程时 Qt 自动排队到主线程，已实测可正确投递。
         # 一并带上触发原句（tail）：在线学习要拿它当训练样本。
         self.last_emotion = emotion
-        self.emotion_detected.emit(emotion, tail)
+        self._emit_safe(self.emotion_detected, emotion, tail)

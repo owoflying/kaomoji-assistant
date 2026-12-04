@@ -332,19 +332,75 @@ def _minimal_presets():
     }
 
 
+def _library_preset(preset_id):
+    """在主题库（主题市场收藏的主题）里查一套，返回预设形态。
+
+    ## 为什么需要
+
+    主题市场里的主题 id 形如 `t-1796385290-6c0dd3`，`load_presets()`
+    只有内置的四套。任何界面（尤其是**独立配置**的候选条、日志窗口）
+    把 `theme_preset` 设成收藏主题的 id 时，`resolve_palette()` 找不到
+    就**静默回退到经典**——用户看到的是"我在候选条选了收藏的主题，
+    结果还是经典配色"。
+
+    这里把它转成和内置预设一样的结构：
+
+        {"name": ..., "light": {...}, "dark": {...}}
+
+    于是下游完全不用区分"内置"和"收藏"。
+
+    :return: 预设形态的 dict；找不到返回 None
+    """
+    if not preset_id:
+        return None
+    try:
+        from core import theme_library as TL
+
+        t = TL.get_theme(TL.load_library(), str(preset_id))
+    except Exception:
+        return None
+    if not isinstance(t, dict):
+        return None
+    out = {"name": t.get("name") or str(preset_id)}
+    got = False
+    for mode in ("light", "dark"):
+        src = t.get(mode)
+        if isinstance(src, dict) and src:
+            out[mode] = dict(src)
+            got = True
+    if not got:
+        return None
+    # 只给了一份时另一份复用（与 theme_library 的规则一致）
+    for mode, other in (("light", "dark"), ("dark", "light")):
+        if mode not in out and other in out:
+            out[mode] = dict(out[other])
+    return out
+
+
 def resolve_palette(preset_id, mode, presets=None, accent=None):
     """取某预设在某明暗下的**完整色板**（含派生色）。
 
-    :param preset_id: 预设 id；不存在时回退到 classic
+    :param preset_id: 预设 id；也可以是主题市场里收藏的主题 id
+                      （`t-...`），不存在时回退到 classic
     :param mode: "light" / "dark"
     :param presets: 预设字典（不传则从文件加载）
     :param accent: 可选的强调色覆盖（系统强调色 / 用户自定义）
     :return: dict，包含 ALL_COLOR_KEYS，另有 name / preset / dark
     """
     ps = presets if presets is not None else load_presets()
-    p = ps.get(preset_id) or ps.get("classic") or {}
+    p = ps.get(preset_id)
+    #: 找到的是不是"用户真的请求的那一个"（内置或收藏）
+    found = True
+    if not p:
+        # 不是内置预设：可能是主题市场里收藏的主题
+        p = _library_preset(preset_id)
+        found = p is not None
+    if not p:
+        p = ps.get("classic") or {}
+        found = False
     if not p:
         p = _minimal_presets()["classic"]
+        found = False
 
     dark = (mode == "dark")
     core = copy.deepcopy(p.get("dark" if dark else "light")
@@ -358,7 +414,11 @@ def resolve_palette(preset_id, mode, presets=None, accent=None):
     full = derive(core, dark)
     full["dark"] = dark
     full["mode"] = mode
-    full["preset"] = preset_id if preset_id in ps else "classic"
+    # preset 要**如实反映**用户选的是哪一个（收藏主题也算），
+    # 否则上层拿它做判断时会以为"还是经典"。
+    # 但请求的 id 不存在时必须回退成 classic——否则上层会以为
+    # "这个不存在的主题被成功应用了"。
+    full["preset"] = preset_id if found else "classic"
     full["name"] = p.get("name", preset_id)
     return full
 

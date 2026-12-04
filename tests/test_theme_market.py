@@ -214,3 +214,139 @@ def test_file_roundtrip(tmp_path):
     ok2, data = TL.read_package_file(path)
     assert ok2
     assert data["name"] == "文件测试"
+
+
+# ---------------------------------------------------------------- 独立配置
+
+#: 一套一眼就能认出来的深蓝配色（与经典差异极大，便于断言）
+BLUE = {
+    "bg": "#0b1220", "card": "#16233a", "card_border": "#24344f",
+    "text": "#e6f0ff", "text_secondary": "#8fa8c8", "accent": "#4da3ff",
+    "window_tint": "rgba(11,18,32,0.92)", "content_surface": "#101a2c",
+}
+
+
+def _add_blue():
+    lib = TL.load_library()
+    ok, msg, t = TL.add_theme(lib, {"name": "深海", "light": BLUE,
+                                    "dark": BLUE})
+    assert ok, msg
+    TL.save_library(lib)
+    return t
+
+
+def test_library_theme_resolves_to_its_own_colors():
+    """**回归**：收藏主题的 id 必须能解析出**它自己**的颜色。
+
+    ## 实测踩到的现象
+
+    在候选条的独立配置里选了收藏的主题，候选条却还是经典配色。
+
+    根因：`resolve_palette()` 只认 `load_presets()` 里的内置四套。
+    收藏主题的 id 形如 `t-1796385290-6c0dd3`，它找不到就**静默回退**
+    到 classic —— 用户看到"选了没反应"。
+    """
+    from core.theme_presets import resolve_palette
+
+    t = _add_blue()
+    pal = resolve_palette(t["id"], "light")
+    assert pal.get("bg") == BLUE["bg"], (
+        "收藏的主题解析出来不是它自己的颜色（bg=%r）——"
+        "说明 resolve_palette 不认识主题库。" % (pal.get("bg"),))
+    assert pal.get("preset") == t["id"], (
+        "preset 应当如实反映用户选的是收藏主题，而不是回退成 classic。")
+
+
+def test_unknown_preset_falls_back_to_classic():
+    """不存在的 id 必须明确回退成 classic（不能假装成功）。"""
+    from core.theme_presets import resolve_palette
+
+    pal = resolve_palette("t-根本不存在", "light")
+    assert pal.get("preset") == "classic", (
+        "未知 preset 应当回退成 classic，否则上层会以为它被成功应用了。")
+
+
+def test_override_uses_library_theme_independently():
+    """**核心回归**：独立配置用收藏主题时，不能污染主配置。
+
+    ## 这里曾经的设计错误
+
+    最初为了让收藏主题生效，应用逻辑会把它的色板写成**全局**的
+    `user_theme.json`。后果：
+
+        给候选条选一套收藏主题
+        → 全局色板被覆盖
+        → 主窗口跟着变（它本来没要求变）
+        → 用户看到"我只改了候选条，怎么全都变了"
+
+    正确做法：让 `resolve_palette()` 认识主题库，各界面直接引用 id。
+    """
+    from core.theme_presets import resolve_palette
+    from core.theme_profile import get_profile, resolve, set_override
+
+    t = _add_blue()
+    cfg = {}
+    set_override(cfg, "picker", {"theme_preset": t["id"]})
+
+    # 候选条用的是收藏主题
+    picker_preset = resolve(cfg, "picker").get("theme_preset")
+    assert picker_preset == t["id"]
+    assert resolve_palette(picker_preset, "light").get("bg") == BLUE["bg"]
+
+    # 主配置**没有**被污染
+    main_preset = get_profile(cfg).get("theme_preset")
+    assert main_preset != t["id"], (
+        "给候选条设独立主题，主配置却被改成了同一个——"
+        "所有界面都会跟着变。")
+    assert resolve_palette(main_preset, "light").get("bg") == "#f3f3f3", (
+        "主窗口应当仍是经典配色。")
+
+
+def test_custom_theme_does_not_require_accent():
+    """**回归**：编辑器产出的主题包只有 7 个键（没有 accent）。
+
+    强调色在本程序里是独立设置的（外观页有专门的「强调色」选项），
+    主题编辑器根本不让它编辑。若把它当成"必需"，用户在主题市场
+    点「新建」、什么都不改直接确定，就会提示"缺少必需的颜色项"，
+    而且对话框已经关了，想改都没地方改。
+    """
+    from ui.theme_editor import ThemeEditorDialog
+
+    from PySide6.QtWidgets import QApplication
+
+    if QApplication.instance() is None:
+        QApplication([])
+    dlg = ThemeEditorDialog({})
+    data = dlg.result_data()
+    for mode in ("light", "dark"):
+        assert "accent" not in data[mode], (
+            "编辑器不应产出 accent——它是独立设置的")
+        assert len(data[mode]) >= len(TL.REQUIRED_KEYS) - 1
+
+    lib = TL.load_library()
+    ok, msg, _t = TL.add_theme(lib, data)
+    assert ok, (
+        "编辑器产出的主题包被库拒绝了（%s）——"
+        "用户点「新建 → 确定」就会看到错误提示。" % msg)
+
+
+def test_editor_highlights_missing_colors():
+    """编辑器要能指出**哪一行**有问题，而不是只说"缺少颜色"。"""
+    from ui.theme_editor import ThemeEditorDialog
+
+    from PySide6.QtWidgets import QApplication
+
+    if QApplication.instance() is None:
+        QApplication([])
+    dlg = ThemeEditorDialog({})
+    # 制造两个问题：一个缺色、一个非法值
+    dlg._data["light"].pop("bg", None)
+    dlg._data["light"]["text"] = "红色"
+
+    bad = dlg._validate()
+    assert len(bad) == 2, bad
+    dlg._highlight_problems(bad)
+    hl = [k for k, row in dlg._rows.items()
+          if getattr(row, "_highlight", False)]
+    assert set(hl) == {"bg", "text"}, (
+        "有问题的行没有被高亮出来：%r" % (hl,))

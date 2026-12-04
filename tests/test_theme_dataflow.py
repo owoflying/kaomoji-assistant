@@ -106,22 +106,54 @@ def test_push_logs_when_field_dropped():
 
 
 def test_theme_editor_forces_reload():
-    """主题编辑器保存后必须**强制重载**，不能依赖 diff。
+    """自定义主题保存后必须**强制重载**，不能依赖 diff。
 
     自定义主题保存时色板已经写到磁盘，但配置里的 `theme_preset`
     可能本来就是 `custom`——这时 `apply_settings` 的 diff 为空，
     强调色改了也看不见（实测 apply_settings 被调用 0 次）。
 
-    正确做法是调一个显式的强制重载入口。
-    """
-    src = _read("ui/pages/appearance_page.py")
-    assert "_force_reload_cb" in src, (
-        "主题编辑器保存后必须走强制重载（_force_reload_cb），"
-        "否则改了强调色但 preset 没变，界面不会刷新。")
+    ## 搬到主题市场之后
 
+    主题编辑器的入口从"外观页的「编辑…」"挪到了"主题市场的「新建」"，
+    所以强制重载的注入点也跟着走：外观页仍然保留 `_force_reload_cb`
+    （市场那边改完色板后由外观页兜底刷新），而市场通过
+    `_apply_market_theme()` → `set_profile()` 写入主题包 + 走配置通道。
+
+    所以这里检查的是"重载能力**仍然存在**"，不再限定它在哪个控件里。
+    """
     win = _read("ui/unified_window.py")
-    assert "_force_reload_theme" in win and "_force_reload_cb" in win, (
-        "UnifiedSettingsWindow 必须实现 _force_reload_theme 并注入给外观页。")
+    assert "_force_reload_theme" in win, (
+        "UnifiedSettingsWindow 必须保留强制重载入口，"
+        "否则改了强调色但 preset 没变时界面不会刷新。")
+    assert "_force_reload_cb" in win, (
+        "强制重载入口必须注入给外观页。")
+
+    # 注：外观页自身不再有 `_force_reload_cb` 的**使用点**——
+    # 配色编辑已经搬到主题市场，那个回调在外观页里没人调了。
+    # 但注入仍然保留在宿主侧（页面属性一直在，插件/未来扩展可用），
+    # 所以只检查宿主。这里显式写下原因，免得后人以为漏了检查。
+
+
+def test_theme_market_writes_profile_not_flat_key():
+    """**回归**：应用主题必须写进主题包，不能只写顶层键。
+
+    `get_profile()` 以 `theme_profile` 为唯一真相，忽略顶层的
+    `config["theme_preset"]`。只写顶层键的结果是：
+
+        config["theme_preset"] == "midnight"      ← 看着改了
+        get_profile(cfg)["theme_preset"] == 旧值   ← 实际没改
+        → 界面纹丝不动（实测踩过）
+
+    必须用 `set_profile()` 写入主题包。
+    """
+    win = _read("ui/unified_window.py")
+    i = win.find("def _appearance_set_preset")
+    assert i > 0
+    j = win.find("\n    def ", i + 10)
+    body = win[i:j]
+    assert "set_profile" in body, (
+        "应用主题必须用 set_profile() 写进主题包——"
+        "只写 config['theme_preset'] 不会生效。")
 
 
 def _strip_comments(text):
@@ -602,30 +634,48 @@ def test_edit_preset_button_always_enabled():
         "那会让高对比度等预设下按钮变灰，而它本该可点。")
 
 
-def test_theme_editor_cancel_restores_combo_value():
-    """取消主题编辑器后，下拉框要回到**打开前那个预设**。
+def test_appearance_page_does_not_edit_colors():
+    """外观页不再直接开主题编辑器 —— 配色编辑统一在主题市场。
 
-    ## 实测踩到的现象
+    ## 为什么要分开
 
-    contrast 预设下点编辑 → 取消 → 下拉跳回「经典」而不是高对比度。
+    原来外观页有「编辑…」直接开编辑器，主题市场里又有「新建」。
+    两处都能改颜色，用户不知道改哪个才生效，直接问
+    "这不和原来外观界面重复了吗"。
 
-    根因：`before = self._ctrl.state().theme_preset` 读的是 controller
-    状态，它只认平铺旧键，可能根本没有 contrast 这个值；
-    `findData` 找不到就退到索引 0（经典）。
+    现在的分工：
+
+        外观页    选**当前用哪套** + 透明度/材质/动画
+        主题市场  管理**收藏**有哪些：新建、导入、导出、删除
+
+    这条测试盯住"外观页里不要再冒出直接改颜色的入口"。
     """
     src = _read("ui/pages/appearance_page.py")
     i = src.find("def _open_theme_editor")
     assert i > 0
-    j = src.find("\n    # ---", i + 10)
-    if j < 0:
-        j = src.find("\n    def ", i + 10)
+    j = src.find("\n    def ", i + 10)
     body = _strip_comments(src[i:j])
 
-    assert "_ctrl.state().theme_preset" not in body, (
-        "取消还原时不该读 controller 状态（它不认识主题包里的预设）——\n"
-        "应当直接记下拉框打开前的 currentData()。")
-    assert "preset_combo.currentData()" in body, (
-        "打开编辑器前应当记下下拉框当前值，用于取消时还原。")
+    assert "ThemeEditorDialog" not in body, (
+        "外观页不该直接打开主题编辑器——配色编辑统一在主题市场，"
+        "两处都能改颜色会让用户不知道哪个生效。")
+    assert "_go_theme_market" in body, (
+        "外观页的编辑入口应当跳转到主题市场。")
+
+
+def test_appearance_preset_combo_lists_library_themes():
+    """外观页的主题下拉要能选到**主题市场里收藏的主题**。
+
+    否则用户在市场里导入了主题，回到外观页却选不到它，
+    等于那个主题只存在于市场页。
+    """
+    src = _read("ui/pages/appearance_page.py")
+    assert "_library_entries" in src, (
+        "外观页的主题下拉必须读取主题库。")
+    assert "_resolve_market_preset" in src, (
+        "收藏主题的 id 不能直接当 theme_preset 用"
+        "（resolve_palette 不认识它，会回退到经典）。"
+        "必须有解析步骤把它转成 custom。")
 
 
 def test_nested_override_change_is_detected():

@@ -500,6 +500,8 @@ class UnifiedSettingsWindow(FramelessShell):
             page._theme_preview_cb = self._appearance_theme_preview
             # 主题编辑器保存后必须强制重载（色板已写盘，不能靠 diff 判断）
             page._force_reload_cb = self._force_reload_theme
+            # 「管理主题…」跳到主题市场页（两处职责分开，见该页说明）
+            page._nav_cb = self._set_page
             # 换材质种类时走「后退 + 遮罩」过渡，与换肤体感一致
             page._animated_apply = self.apply_material_with_fade
             page.refresh_from_controller()
@@ -1070,25 +1072,24 @@ class UnifiedSettingsWindow(FramelessShell):
             pass
 
     def _apply_market_theme(self, preset_id):
-        """主题市场点「应用」：切换当前主题。
+        """主题市场点「应用」：切换主窗口当前主题。
 
-        :param preset_id: 内置预设 id（如 "midnight"），或 "custom"
+        :param preset_id: 内置预设 id（"midnight"）或收藏主题 id（"t-..."）
 
-        ## 自定义主题怎么应用
+        ## 收藏主题直接写 id，不写全局色板
 
-        `custom` 这个预设的色板来自磁盘上的用户主题。所以应用一套自定义
-        主题 = **把它的色板写成"当前自定义主题"**，再切到 custom。
+        最初版本是"把收藏主题的色板写成全局 custom，再切到 custom"。
+        那样会让**所有**界面一起变，包括那些设了独立配置的——用户
+        只想要主窗口换个样子，结果候选条也跟着变了。
 
-        这两步谁先谁后很重要：必须先写盘、再切 preset，否则切过去时
-        读到的还是上一套色板，界面会闪一下旧配色。
+        现在 `resolve_palette()` 已经认识主题库（`_library_preset`），
+        直接把收藏主题的 id 写进 `theme_preset` 就行：
+
+            主配置 preset = "t-xxx"   → 主窗口用它
+            候选条覆盖层不动          → 候选条保持原样
         """
         try:
-            if preset_id and preset_id != "custom":
-                # 内置主题：只改 preset
-                self._appearance_set_preset(preset_id)
-                return True
-            # custom：市场那边已经把色板写进库了，这里把它设为"当前"
-            self._appearance_set_preset("custom")
+            self._appearance_set_preset(preset_id or "classic")
             return True
         except Exception:
             return False

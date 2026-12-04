@@ -31,6 +31,63 @@ from ui.pages._scaffold import (
 from ui.toggle_switch import ToggleSwitch
 
 
+def _library_entries():
+    """主题市场里收藏的主题（按名字排序）。
+
+    读库失败时返回空列表——外观页不该因为主题库损坏而打不开。
+    """
+    try:
+        from core import theme_library as TL
+
+        lib = TL.load_library()
+        items = [t for t in lib.get("themes", []) if isinstance(t, dict)]
+        items.sort(key=lambda t: str(t.get("name") or ""))
+        return items
+    except Exception:
+        return []
+
+
+def _resolve_market_preset(preset_id):
+    """校验下拉选中的 `theme_preset` 是否可用。
+
+    ## 曾经的弯路：不要在这里写全局色板
+
+    最初版本为了让收藏主题生效，会把它的色板写成**全局**的
+    `user_theme.json`。这在独立配置下是灾难：
+
+        给候选条选一套收藏主题
+        → 全局 user_theme.json 被覆盖
+        → 主窗口和其它界面跟着变（它们本来没要求变）
+        → 用户看到"我只改了候选条，怎么全都变了"
+
+    正确做法是让 `resolve_palette()` **认识主题库**（见
+    `core/theme_presets._library_preset`），这样：
+
+        * 主配置写 preset = "t-xxx" → 主窗口用它
+        * 覆盖层写 preset = "t-yyy" → 只有那个界面用它
+        * 互不影响，也不碰全局色板
+
+    所以这里只做一件事：确认这个值有对应主题，免得写个死链。
+
+    :return: 可以写入的值；不可用返回 None
+    """
+    s = str(preset_id or "")
+    if not s:
+        return None
+    if s == "custom":
+        return "custom"
+    try:
+        from core.theme_presets import load_presets, resolve_palette
+
+        if s in (load_presets() or {}):
+            return s               # 内置预设
+        pal = resolve_palette(s, "light")
+        # 找不到时 resolve_palette 会回退到 classic 并把 preset 改成它
+        return s if pal.get("preset") == s else None
+    except Exception:
+        return s
+
+
 class AppearancePage(QWidget):
     """外观设置页。
 
@@ -46,7 +103,7 @@ class AppearancePage(QWidget):
     #: 既让能力判断失效，又会在操作时抛 RuntimeError。
     _DYNAMIC_ATTRS = (
         "_follow_check",
-        "theme_combo", "preset_combo", "edit_preset_btn",
+        "theme_combo", "preset_combo", "manage_themes_btn",
         "panel_alpha_slider", "panel_alpha_slider_value",
         "material_check", "material_combo",
         "material_strength_slider", "material_strength_slider_value",
@@ -504,25 +561,81 @@ class AppearancePage(QWidget):
         return self.theme_combo
 
     def _preset_row(self):
+        """主题选择：内置预设 + 主题市场里收藏的主题。
+
+        ## 与「主题市场」的分工（避免两处重复）
+
+            外观页    选**当前用哪一套**，以及透明度/材质/动画这些
+                       "调当前界面"的事
+            主题市场  管理**收藏**有哪些主题：新建、导入、导出、
+                       重命名、删除、分享
+
+        所以这里只有一个下拉 + 一个"管理主题…"按钮（跳去市场），
+        不再放"编辑颜色"——那是市场里"新建/编辑"的职责，放两处
+        只会让人不知道改哪个才生效。
+        """
         from core.theme_presets import preset_choices
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         self.preset_combo = FluentComboBox(self._theme)
-        for pid, name in preset_choices():
-            self.preset_combo.addItem(name, pid)
-        self.preset_combo.addItem("自定义", "custom")
+        self._fill_preset_items(preset_choices)
         self.preset_combo.currentIndexChanged.connect(
             lambda *_a: self._on_preset_changed())
         self.preset_combo.setMinimumWidth(110)
         row.addWidget(self.preset_combo)
 
-        self.edit_preset_btn = QPushButton("编辑…")
-        self.edit_preset_btn.setToolTip("调整自定义主题的颜色")
-        self.edit_preset_btn.clicked.connect(self._open_theme_editor)
-        row.addWidget(self.edit_preset_btn)
+        self.manage_themes_btn = QPushButton("管理主题…")
+        self.manage_themes_btn.setToolTip(
+            "打开主题市场：新建、导入、导出、删除主题")
+        self.manage_themes_btn.clicked.connect(self._go_theme_market)
+        row.addWidget(self.manage_themes_btn)
         row.addStretch(1)
         return row
+
+    def _fill_preset_items(self, preset_choices=None):
+        """填充预设下拉：内置 → 收藏的主题 → 自定义。
+
+        收藏的主题排在内置之后、自定义之前——它们是"整套可直接用的
+        配色"，和自定义那种"临时调出来的"性质不同。
+        """
+        if preset_choices is None:
+            from core.theme_presets import preset_choices as _pc
+
+            preset_choices = _pc
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.clear()
+            for pid, name in preset_choices():
+                self.preset_combo.addItem(name, pid)
+            for t in _library_entries():
+                self.preset_combo.addItem(
+                    "%s（收藏）" % t.get("name", "未命名"), t["id"])
+            self.preset_combo.addItem("自定义", "custom")
+        finally:
+            self.preset_combo.blockSignals(False)
+
+    def refresh_presets(self):
+        """主题库变化后重建下拉（由宿主在切换页面时调用）。"""
+        if getattr(self, "preset_combo", None) is None:
+            return
+        cur = self.preset_combo.currentData()
+        self._fill_preset_items()
+        idx = self.preset_combo.findData(cur)
+        if idx >= 0:
+            self.preset_combo.blockSignals(True)
+            self.preset_combo.setCurrentIndex(idx)
+            self.preset_combo.blockSignals(False)
+
+    def _go_theme_market(self):
+        """跳去主题市场页（由宿主连的信号，失败则静默）。"""
+        nav = getattr(self, "_nav_cb", None)
+        if callable(nav):
+            try:
+                nav("themes")
+                return
+            except Exception:
+                pass
 
     def _slider_row(self, attr, config_key, lo, hi, fmt="%d%%",
                     on_change=None):
@@ -811,8 +924,13 @@ class AppearancePage(QWidget):
     def _on_preset_changed(self):
         if self._loading:
             return
-        self._sync_preset_btn()
-        self._push(theme_preset=self.preset_combo.currentData() or "classic")
+        raw = self.preset_combo.currentData() or "classic"
+        # 收藏主题的 id 不能直接当 preset（resolve_palette 不认识它），
+        # 先解析成 "custom"（见 `_resolve_market_preset` 的说明）
+        preset = _resolve_market_preset(raw)
+        if preset is None:
+            return
+        self._push(theme_preset=preset)
 
     def _sync_preset_btn(self):
         """同步「编辑…」按钮的可用性。
@@ -886,7 +1004,7 @@ class AppearancePage(QWidget):
                 clear_btn.setEnabled(mat_on and has_img)
 
             # 主题相关：只有开了独立配置（或就是主窗口）才能改
-            _set(("theme_combo", "preset_combo", "edit_preset_btn",
+            _set(("theme_combo", "preset_combo", "manage_themes_btn",
                   "panel_alpha_slider"), own)
         except Exception as _e:
             from core.swallow import _report
@@ -1015,83 +1133,22 @@ class AppearancePage(QWidget):
         del sp
 
     def _open_theme_editor(self):
-        """打开主题编辑器（自定义配色）。"""
-        from ui.theme_editor import ThemeEditorDialog
+        """去主题市场里新建 / 编辑主题。
 
-        parent = self.window()
-        cb = getattr(self, "_theme_preview_cb", None)
+        ## 为什么改到市场里去
 
-        def _preview(cfg, palette=None):
-            if cb is not None:
-                cb(cfg, palette)
+        原来外观页有个「编辑…」直接开主题编辑器，主题市场里又有
+        「新建」——两处都能改颜色，用户不知道改哪个才生效，直接问
+        "这不和原来外观界面重复了吗"。
 
-        # ⚠ 记录"打开编辑器之前用户选的是哪个预设"，用于取消时还原。
-        #
-        # 不能读 `self._ctrl.state().theme_preset`——那是 **controller**
-        # 的状态，它只认平铺旧键，和主题包（唯一真相）可能不一致。
-        #
-        # 实测症状：高对比度（contrast）下点编辑 → 取消 → 下拉跳回
-        # 「经典」而不是「高对比度」。因为 controller 的 state 里
-        # 根本没有 contrast 这个值，`findData` 找不到就退到索引 0。
-        #
-        # 直接读下拉框当前值最可靠：它就是用户看到的那个。
-        before = self.preset_combo.currentData() or "classic"
-        dlg = ThemeEditorDialog(self._ctrl.config(), on_preview=_preview,
-                                parent=parent)
-        if dlg.exec() != dlg.DialogCode.Accepted:
-            if cb is not None:
-                cb(self._ctrl.config(), None)
-            # 取消：恢复原来的预设选择
-            self._loading = True
-            try:
-                idx = self.preset_combo.findData(before)
-                self.preset_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            finally:
-                self._loading = False
-            self._sync_preset_btn()
-            return
+        现在职责分开：
 
-        from core.theme_presets import save_user_theme
+            外观页    选**当前用哪套** + 透明度/材质/动画
+            主题市场  管理**收藏**有哪些：新建、导入、导出、删除
 
-        ok, msg = save_user_theme(dlg.result_data())
-        if not ok:
-            return
-        # 自定义主题的色板已经**写到磁盘**了。必须强制重载，
-        # 不能只调 `_push(theme_preset="custom")`——
-        # 若当前 preset 本来就是 custom，diff 为空、apply_settings 不触发，
-        # 结果就是"编辑器里改了强调色，点了确定却什么都不发生"。
-        # 这正是之前反复踩的"配置提前落盘、差异比对失效"坑。
-        cb2 = getattr(self, "_force_reload_cb", None)
-        if cb2 is not None:
-            try:
-                cb2()
-            except Exception as _e:
-                from core.swallow import _report
-                _report('外观操作', _e, source="appearance")
-        if cb is not None:
-            cb(self._ctrl.config(), None)
-        # ⚠ 设置下拉框时必须屏蔽信号，但**必须在 `_push` 之前恢复**
-        # `_loading`。
-        #
-        # `_push()` 第一行就是 `if self._loading: return`。原来这里把
-        # `_loading` 的恢复放在 `finally` 里、而 `_push` 在 finally **之后**，
-        # 看起来没问题——但只要有任何一条异常路径让 `_loading` 没恢复，
-        # 或者在 `_loading = True` 期间调用了 `_push`，改动就会被**静默丢弃**：
-        #
-        #     编辑器里改了颜色 → 点确定 → 下拉变成「自定义」
-        #     → 但配置里 theme_preset 仍是原来的 contrast
-        #     → 界面看着变了，实际没保存（下次启动又变回去）
-        #
-        # 现在显式保证：改下拉框 = 屏蔽信号；`_push` 单独调用，不受影响。
-        try:
-            self._loading = True
-            idx = self.preset_combo.findData("custom")
-            self.preset_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        finally:
-            self._loading = False
-        self._sync_preset_btn()
-        # 明确提交"当前预设 = 自定义"，让配置与界面一致
-        self._push(theme_preset="custom")
+        保留方法名是为了不破坏既有调用点。
+        """
+        self._go_theme_market()
 
     # ------------------------------------------------------------ 刷新
     def refresh_from_controller(self):

@@ -340,14 +340,23 @@ class ThemeMarketDialog(QWidget):
                 return
 
     def _on_import(self):
-        """导入一个或多个主题包。"""
+        """导入一个或多个主题包。
+
+        ## 颜色不全的文件不直接拒绝，而是**打开编辑器让用户补**
+
+        别人的包可能只写了一部分颜色，或者颜色值写错。直接拒绝等于
+        "这文件没救了"，但用户其实只是少了一项。
+
+        所以：解析出能用的部分 → 打开编辑器预填 → 缺的地方会**橙色
+        高亮**，用户补完保存即可。这比"导入失败"有用得多。
+        """
         paths, _ = QFileDialog.getOpenFileNames(
             self, "导入主题包", "",
             "主题包 (*.json);;所有文件 (*.*)")
         if not paths:
             return
 
-        added, failed = [], []
+        added, failed, needs_fix = [], [], []
         for path in paths:
             ok, data = TL.read_package_file(path)
             if not ok:
@@ -356,6 +365,10 @@ class ThemeMarketDialog(QWidget):
             ok2, msg, t = TL.import_package(data, self._lib)
             if ok2:
                 added.append(t.get("name") or "未命名")
+                continue
+            # 失败：看看能不能当"待修补"处理
+            if isinstance(data, dict) and self._can_repair(data):
+                needs_fix.append((os.path.basename(path), data))
             else:
                 failed.append("%s：%s" % (os.path.basename(path), msg))
 
@@ -367,17 +380,79 @@ class ThemeMarketDialog(QWidget):
             self._reload_list()
             self.library_changed.emit()
 
+        # 有"色不全"的包：逐个打开编辑器让用户补齐
+        repaired = []
+        for fname, data in needs_fix:
+            if self._repair_package(fname, data):
+                repaired.append(fname)
+
+        if added or repaired:
+            TL.save_library(self._lib)
+            self._reload_list()
+            self.library_changed.emit()
+
         lines = []
         if added:
             lines.append("已导入 %d 套：\n  %s" % (len(added), "、".join(added)))
+        if repaired:
+            lines.append("补齐后导入 %d 套：\n  %s"
+                         % (len(repaired), "\n  ".join(repaired)))
         if failed:
             lines.append("有 %d 个文件没能导入：\n  %s"
                          % (len(failed), "\n  ".join(failed)))
         text = "\n\n".join(lines) or "没有可导入的文件"
-        if failed and not added:
+        if failed and not (added or repaired):
             QMessageBox.warning(self, "导入主题", text)
         else:
             QMessageBox.information(self, "导入主题", text)
+
+    def _can_repair(self, data):
+        """判断一个不合法的包是否"打开编辑器就能补好"。
+
+        只要求它有至少一份像样的色板；完全是垃圾文件就别折腾用户了。
+        """
+        for mode in ("light", "dark"):
+            src = data.get(mode)
+            if isinstance(src, dict) and len(src) >= 3:
+                return True
+        return False
+
+    def _repair_package(self, fname, data):
+        """打开编辑器预填这个包，让用户补齐缺失的颜色。
+
+        :return: 是否成功导入
+        """
+        try:
+            from ui.theme_editor import ThemeEditorDialog
+        except Exception:
+            return False
+
+        box = QMessageBox(self)
+        box.setWindowTitle("导入主题")
+        box.setIcon(QMessageBox.Information)
+        box.setText("「%s」的颜色不完整" % fname)
+        box.setInformativeText(
+            "缺的地方会用**橙色高亮**标出来，补完点确定即可导入。\n\n"
+            "要现在补齐吗？")
+        yes = box.addButton("补齐", QMessageBox.AcceptRole)
+        box.addButton("跳过", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return False
+
+        dlg = ThemeEditorDialog(self._config, parent=self.window())
+        try:
+            dlg.load_package(data)
+        except Exception:
+            pass
+        # 编辑器自己会校验并高亮；这里只在它通过后收下
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return False
+        ok, msg, _t = TL.add_theme(self._lib, dlg.result_data())
+        if not ok:
+            QMessageBox.warning(self, "导入主题", msg)
+            return False
+        return True
 
     def _on_export(self):
         """导出选中主题（支持多选时逐个导出到同一目录）。"""

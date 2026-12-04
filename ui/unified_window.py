@@ -504,6 +504,9 @@ class UnifiedSettingsWindow(FramelessShell):
             page._nav_cb = self._set_page
             # 换材质种类时走「后退 + 遮罩」过渡，与换肤体感一致
             page._animated_apply = self.apply_material_with_fade
+            # 拖动滑块的**实时预览**：只让窗口按新参数重绘，不落盘。
+            # 以前拖动时界面毫无反应（要到松手才应用一次），手感像坏了一半。
+            page._host_refresh = self._live_refresh_appearance
             page.refresh_from_controller()
             return page
 
@@ -863,6 +866,22 @@ class UnifiedSettingsWindow(FramelessShell):
                 pass
         self._update_backdrop()
         self.update()
+
+    def _live_refresh_appearance(self):
+        """拖动外观滑块时的**实时预览**：只重绘，不落盘、不走 apply_settings。
+
+        与 `refresh_visuals()` 的区别只在语义归属：这个方法是给
+        `AppearancePage._host_refresh` 用的钩子，入口写成一个具名方法
+        而不是让页面自己摸 `self.update()`，这样页面不需要知道
+        主窗口内部有没有卡片缓存要清。
+
+        ⚠ 这里**不能**调 `apply_config()`：它要重贴 QSS（1~2.5 秒），
+        拖动中每来一格都等这么久，就是"滑块拖起来像幻灯片"的成因。
+        """
+        try:
+            self.refresh_visuals()
+        except Exception:
+            pass
 
     def refresh_visuals(self):
         """只重绘、不重贴 QSS / 不刷子页。
@@ -1280,17 +1299,18 @@ class UnifiedSettingsWindow(FramelessShell):
         """背景材质是否启用（总开关 + 有实际内容）。
 
         材质关着时用纯主题色——最省资源，也避免模糊计算的 40~120ms 开销。
-        """
-        if not bool(self.config.get("material_enabled", False)):
-            return False
-        mat = str(self.config.get("material_type", "none") or "none").lower()
-        if mat in ("blur", "frosted", "fog"):
-            return True
-        # material_type=none 时，只要设置了背景图也算启用
-        try:
-            from ui.window_material import background_path
 
-            return bool(background_path())
+        判定收敛到 `ui.material_composer.material_active()`。这里只负责
+        把「本界面生效的参数」（含表面覆盖层）取出来喂给它。
+        """
+        from ui.material_composer import material_active
+        from ui.window_material import background_path
+
+        try:
+            from core.theme_profile import resolve
+
+            return material_active(resolve(self.config, "main"),
+                                   background_path())
         except Exception:
             return False
 

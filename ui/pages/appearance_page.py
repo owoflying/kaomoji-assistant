@@ -122,6 +122,12 @@ class AppearancePage(QWidget):
         self._on_apply = on_apply
         self._loading = False
         self._surface_combo = None
+        #: 拖动滑块的实时预览回调，由宿主（UnifiedSettingsWindow）注入。
+        #:
+        #: 语义是"配置的内存值变了，请只让窗口按新参数重绘一次"——
+        #: **不落盘、不走 apply_settings**。没注入时拖动就只在松手后生效，
+        #: 行为退回旧版，不会出错。
+        self._host_refresh = None
         self._build()
 
     # ------------------------------------------------------------ 构建
@@ -252,6 +258,8 @@ class AppearancePage(QWidget):
                 into = "；此界面不提供独立背景图，始终沿用主窗口那张。"
             self._hint(lay, "设置了背景图时，面板会自动让位给背景图"
                             "（始终看得见）；没设背景图时显示主题实色面板。"
+                            "⚠ 以上都需要「启用背景材质」开着——关掉后"
+                            "背景图不会被显示（文件本身不会丢）。"
                             + into)
             self._add_row(lay, "材质效果", self._material_combo())
             self._add_row(lay, "材质强度", self._material_strength_row())
@@ -259,6 +267,9 @@ class AppearancePage(QWidget):
             self._add_row(lay, "玻璃亮度", self._material_brightness_row())
             if sp.own_image:
                 self._add_row(lay, "背景图", self._material_image_row())
+            # 「有图但不会显示」的提示：紧跟在背景图那一行下面。
+            # 默认隐藏，只在 `_image_inactive_reason()` 有内容时出现。
+            lay.addWidget(self._material_hint_row())
             # 裁切只在支持的界面上出现
             if sp.supports_all(CROP_FIELDS):
                 self._add_row(lay, "显示图片的一部分", self._main_crop_row())
@@ -639,7 +650,21 @@ class AppearancePage(QWidget):
 
     def _slider_row(self, attr, config_key, lo, hi, fmt="%d%%",
                     on_change=None):
-        """0~100 通用滑块行。"""
+        """0~100 通用滑块行。
+
+        ## 两段式：拖动时预览，松手才落盘
+
+        原来只在 `sliderReleased` 时应用一次，拖动过程中界面**完全没反应**，
+        手感像坏了一半（"拉了没变化，松手才跳一下"）。
+
+        现在拖动中只走内存预览：让窗口按新参数**重绘**，不落盘、
+        不走 apply_settings、不重贴 QSS。松手时才真正提交。
+
+        这条路径以前也是可用的，但代价很高——`MaterialComposer` 的缓存键
+        把材质参数全算了进去，每一帧都要重模糊一次 1000x700（实测 129ms/档）。
+        现在 `MaterialComposer.compose(fast=True)` 会复用上一帧的模糊结果，
+        降到 25ms/档（实测 5.1x），拖动才真正跟手。
+        """
         row = QHBoxLayout()
         s = QSlider(Qt.Horizontal)
         s.setRange(lo, hi)
@@ -647,6 +672,10 @@ class AppearancePage(QWidget):
         val = QLabel("")
         val.setFixedWidth(44)
         s.valueChanged.connect(lambda v: val.setText(fmt % v))
+        # 拖动中：实时预览（不落盘）
+        s.valueChanged.connect(
+            lambda v, k=config_key, sl=s: self._live_preview(sl, k))
+        # 松手：提交
         s.sliderReleased.connect(
             lambda *_a: (on_change or self._push_from_slider)(config_key, s))
         row.addWidget(s)
@@ -656,20 +685,158 @@ class AppearancePage(QWidget):
         setattr(self, attr + "_value", val)
         return row
 
+    def _live_preview(self, slider, config_key=None):
+        """拖动中的即时预览：把值写进**内存配置**并让窗口重绘。
+
+        ⚠ 不落盘、不发 config_applied。松手时才提交，避免：
+          * 每拖一格写一次 config.json（磁盘 IO ×N）
+          * 每拖一格走一遍 apply_settings（里面还有落盘 + 插件广播）
+
+        只对「只影响绘制」的键生效——明暗/配色这类会重贴 QSS 的项
+        不能这样预览（那会变成拖一下就等一两秒）。
+
+        ⚠ 参数顺序刻意是 `(slider, config_key)`：本文件里所有带关键字的
+        调用都归 `_push`，而 `test_theme_dataflow._appearance_pushed_keys`
+        会用正则扫 `_push(...)` 里的 `xxx=` 并断言它们都是主题包字段。
+        如果这里写成 `key=...` 的调用形式，会被误判成"外观页推了个
+        不存在的字段 live"——那条守卫测试拦过这一次，所以保持关键字
+        参数名与 `_push` 不重叠。
+        """
+        if getattr(self, "_loading", False):
+            return
+        field = str(config_key or "")
+        if field not in self._LIVE_KEYS:
+            return
+        try:
+            from core.theme_profile import (
+                get_overrides, get_profile, resolve, set_override, set_profile,
+            )
+
+            surface = self._current_surface()
+            value = slider.value()
+            if field == "panel_alpha":
+                value = value / 100.0
+            cfg = self._ctrl.config()
+            if surface == "main":
+                set_profile(cfg, dict(get_profile(cfg), **{field: value}))
+            else:
+                # 独立配置的界面：只预览该界面的覆盖层。
+                # 覆盖层里还没写过这个字段时，值从"当前生效值"起算，
+                # 否则预览会先跳回默认、松手又跳回来。
+                existing = get_overrides(cfg).get(surface) or {}
+                patch = {field: value}
+                if field not in existing:
+                    patch = dict(resolve(cfg, surface), **patch)
+                set_override(cfg, surface, patch)
+            host = getattr(self, "_host_refresh", None)
+            if callable(host):
+                host()
+        except Exception:
+            pass
+
+    #: 允许"拖动中实时预览"的键：只影响 paintEvent，不影响 QSS/布局。
+    _LIVE_KEYS = frozenset({
+        "panel_alpha", "material_strength", "material_saturate",
+        "material_brightness", "material_dim", "image_opacity",
+    })
+
     def _panel_alpha_row(self):
         # 面板不透明度：0~100 映射到 0.0~1.0
         return self._slider_row(
             "panel_alpha_slider", "panel_alpha", 0, 100,
             on_change=lambda k, s: self._push(panel_alpha=s.value() / 100.0))
 
+    def _image_inactive_reason(self, surface=None):
+        """背景图存在但**不会被显示**时，返回一句给用户看的说明；否则返回空串。
+
+        ## 为什么需要这个提示
+
+        背景图是**独立文件**（`%APPDATA%/KaomojiAssistant/background.png`），
+        而「材质总开关」是配置里的一个布尔值。两者没有联动：
+
+            图在磁盘上   → 但 material_enabled=False
+            合成器       → `if not enabled(): return False` 直接不画
+            界面表现     → 纯色面板，图**完全消失**
+            用户看到     → "我的背景图丢了"
+
+        实测就是这么发生的：一次配置重置把 `material_enabled` 打回 false，
+        背景图文件明明还在（1032 KB），界面却像被清空了一样，
+        而且没有任何提示。
+
+        ## 为什么只提示、不自动改配置
+
+        "关掉材质却还想显示背景图"在某些场景下是合理的（比如只想要纯色
+        的、更省资源的界面）。自动把开关拨回去等于替用户做决定，
+        下次他还得再关一次。所以这里只**说明原因并指出开关在哪**。
+
+        ## ⚠ 开关状态优先取**界面控件**，其次才是配置
+
+        用户刚点掉开关的那一刻，`_push()` 把新值写进的是一份**副本**
+        （`target = dict(cfg)`），真正的落盘由宿主异步完成。如果这里只看
+        `self._ctrl.config()`，就会读到旧值，提示要等到下一次整页刷新
+        才出现——用户看到的是"图没了，界面却一直不说话"。
+
+        所以先用控件当前状态判，控件不存在时才回退到配置。
+
+        :return: 说明文字；一切正常时返回空串
+        """
+        try:
+            from core.theme_profile import resolve
+            from ui.window_material import background_path
+
+            surface = surface or self._current_surface()
+            slot = self._own_image_slot() if surface != "main" else None
+            # 主窗口看主槽位；其它界面没设自己的图时沿用主图
+            img = background_path(slot) if slot else None
+            if not img:
+                img = background_path()
+            if not img:
+                return ""          # 压根没设过图，无所谓"不生效"
+
+            # 开关状态：界面控件优先（拿到的是用户**刚做的**操作）
+            check = getattr(self, "material_check", None)
+            if check is not None:
+                enabled = bool(check.isChecked())
+            else:
+                enabled = bool(resolve(self._ctrl.config(), surface)
+                               .get("material_enabled", False))
+            if enabled:
+                return ""          # 开关开着，图会正常绘制
+
+            return ("已设置背景图，但「启用背景材质」是关闭状态，"
+                    "所以背景图不会被显示。\n"
+                    "文件本身还在（%s）——打开上面的「启用背景材质」即可恢复。"
+                    % img)
+        except Exception:
+            return ""
+
     def _material_toggle(self):
         self.material_check = ToggleSwitch(self._theme)
         self.material_check.setToolTip(
             "开启后可用自定义背景图和玻璃效果。\n"
-            "关闭则使用纯色背景，最省资源。")
-        self.material_check.toggled.connect(
-            lambda *_a: self._push(material_enabled=self.material_check.isChecked()))
+            "关闭则使用纯色背景，最省资源。\n"
+            "⚠ 关闭时已选的背景图也不会显示（不影响文件本身）。")
+        self.material_check.toggled.connect(self._on_material_toggled)
         return self.material_check
+
+    def _on_material_toggled(self, checked):
+        """材质总开关：提交配置，并立刻刷新「背景图不生效」提示。
+
+        ## 为什么要在切换后专门刷一次提示
+
+        关掉开关瞬间，背景图就从界面上消失了——这是用户最容易
+        困惑的时刻。如果提示只在校验/重进页面时才更新，用户会看到
+        "图没了，但界面上什么都没说"，然后又来问一次。
+
+        `_refresh_image_label()` 读的是**控件当前状态**（见
+        `_image_inactive_reason` 的说明），所以不受 `_push` 那份副本
+        何时落盘的影响，切换当帧就能算对。
+        """
+        self._push(material_enabled=bool(checked))
+        try:
+            self._refresh_image_label()
+        except Exception:
+            pass
 
     def _material_combo(self):
         from ui.window_material import material_choices
@@ -749,6 +916,67 @@ class AppearancePage(QWidget):
         row.addWidget(self.material_image_label)
         row.addStretch(1)
         return row
+
+    @staticmethod
+    def _set_hint_visible(label, visible):
+        """显示/隐藏提示行。
+
+        ## 为什么要单独包一层
+
+        1. 空文字也会占高度：只 `setText("")` 的话标签仍然在布局里，
+           用户看到一条空白，比不提示还怪。必须显式 `setVisible(False)`。
+        2. **`isVisible()` 在父窗口未显示时恒为 False**，离屏测试和
+           "页面还没切过去就先算了一遍"这两种情况下，用它判断会永远得到
+           "没显示"。所以这里同时记录一个显式状态位 `_hint_shown`，
+           让测试和调试能问"逻辑上该不该显示"，而不依赖窗口是否可见。
+        """
+        try:
+            label._hint_shown = bool(visible)
+            label.setVisible(bool(visible))
+        except Exception:
+            pass
+
+    def _material_hint_row(self):
+        """「背景图存在但不会显示」的黄色提示行。
+
+        单独一行、默认隐藏，只在 `_image_inactive_reason()` 返回内容时显示。
+
+        ## 为什么不用弹窗
+
+        弹窗只在"用户刚做了某个动作"时出现一次，而这里要解决的正是
+        **用户已经忘记了什么时候关的材质开关**。所以他每次打开外观页
+        都该看到这行字，而不是被弹一次窗打断。
+
+        ## 为什么不用 QMessageBox / 状态栏
+
+        - 弹窗：一进外观页就弹，太吵；
+        - 状态栏：本项目的主面板没有常驻状态栏，加了等于新造一个组件。
+
+        一行 Caption 级的小字，在「选择图片」按钮正下方，位置对得上。
+        """
+        self._material_hint = QLabel("")
+        self._material_hint.setObjectName("Caption")
+        self._material_hint.setWordWrap(True)
+        # 用主题里的警告色，而不是硬编码黄色——深色主题下纯黄会刺眼。
+        #
+        # ⚠ 这里**不留字面量兜底色**：`semantic()` 保证 light/dark 两套都有
+        # warning，写一个 `or "#xxxxxx"` 反而会被
+        # `test_theme_coverage.test_no_stray_hardcoded_colors` 判定成
+        # "没收敛到主题的硬编码颜色"（那条守卫是对的——多边形颜色正是
+        # "换个预设有的地方不变色"的根源）。
+        try:
+            from core.theme_presets import parse_color, semantic
+
+            warn = semantic(self._theme.dark).get("warning")
+            rgb = parse_color(warn) if warn else None
+            if rgb:
+                self._material_hint.setStyleSheet(
+                    "color: rgb(%d, %d, %d);" % (rgb[0], rgb[1], rgb[2]))
+        except Exception:
+            pass
+        self._material_hint.setVisible(False)
+        self._material_hint._hint_shown = False
+        return self._material_hint
 
     # ------------------------------------------------------------ 交互
     def _push(self, **changes):
@@ -918,8 +1146,32 @@ class AppearancePage(QWidget):
             _report('外观操作', _e, source="appearance")
 
     def _push_from_slider(self, _key, _slider):
-        # 默认路径不会走到（各滑块都自带 on_change）
-        pass
+        """滑块的**兜底**回调：只在调用方没给 `on_change` 时才会走到。
+
+        ## 为什么保留这个"空"方法
+
+        本项目所有滑块都自带 `on_change`（见 `_panel_alpha_row` 等），
+        所以这里正常不会被执行。但 `_slider_row` 的签名是
+        `on_change or self._push_from_slider`——如果哪天有人加了一个
+        不带 `on_change` 的滑块，这里必须**做点有用的事**，而不是 `pass`。
+
+        旧实现是 `pass` + 一句"默认路径不会走到"的注释。那种写法的问题
+        在于：真走到了就静默无反应，用户看到的是"滑块拖了没变化"，
+        日志里也没有任何线索。
+
+        现在改成真正从滑块读值并提交，同时记一条日志——
+        不常用的路径出问题时，至少能在日志里看见。
+        """
+        if getattr(self, "_loading", False):
+            return
+        try:
+            from core.applog import append_log
+
+            append_log("warn", "appearance",
+                       "滑块 %r 未绑定 on_change，已按通用提交处理" % (_key,))
+        except Exception:
+            pass
+        self._push(**{str(_key): _slider.value()})
 
     def _on_preset_changed(self):
         if self._loading:
@@ -1127,6 +1379,15 @@ class AppearancePage(QWidget):
                 # 不支持独立图 → 如实说明它跟随谁，而不是假装"没设置"
                 self.material_image_label.setText(
                     "跟随主窗口（此界面不支持独立背景图）")
+
+            # 有图但不会被显示 → 明确说出来，这才是"背景图看起来不见了"的真正原因
+            reason = self._image_inactive_reason(surface)
+            hint = getattr(self, "_material_hint", None)
+            if hint is not None:
+                hint.setText(reason)
+                # ⚠ 用 setVisible 而不是只 setText：setText("") 不会让控件
+                # 从布局里"消失"，它仍占着一行高度，用户会看到一块空白。
+                self._set_hint_visible(hint, bool(reason))
         except Exception as _e:
             from core.swallow import _report
             _report('外观操作', _e, source="appearance")

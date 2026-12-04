@@ -72,7 +72,7 @@ __all__ = [
     "SURFACES", "SURFACE_IMAGE_SLOTS", "clear_override",
     "effective_image_slot", "get_overrides", "get_profile",
     "has_override", "migrate_legacy", "normalize", "resolve",
-    "set_override", "set_profile",
+    "set_override", "set_profile", "sync_flat_keys",
 ]
 
 #: 兼容旧引用名（本模块内部一直用 `_RANGES` 等私有名）
@@ -213,7 +213,7 @@ def migrate_legacy(cfg):
 
 
 def get_profile(cfg):
-    """取主配置（已归一化）。
+    """取主配置（已归一化），并把平铺键刷成同一份值。
 
     ## 主题包是**唯一真相**
 
@@ -229,42 +229,108 @@ def get_profile(cfg):
         1. `migrate_legacy()` 先把旧键并入主题包（只做一次，之后
            主题包已存在就跳过）
         2. 之后一律以主题包为准
+        3. **顺手把平铺键同步过去**——这样即便有漏网的旧读取点
+           直接读 `cfg["theme_mode"]`，拿到的也是同一份真相，
+           不会再出现"这一处 light、那一处 dark"
 
-    外部代码要改外观，应该走 `set_profile()`（它会同步写旧键），
-    而不是直接改平铺键。
+    ⚠ 第 3 步是**有副作用的**（会写 cfg）。它改的只是派生值，
+    不改变任何语义，但调用方如果传进来的是一份"只读视图"要自己注意。
     """
     migrate_legacy(cfg)
     prof = normalize(cfg.get("theme_profile"))
-    # 迁移后主题包就是唯一真相；把归一化结果写回，避免每次重算
     cfg["theme_profile"] = prof
+    sync_flat_keys(cfg)
     return prof
 
 
-def set_profile(cfg, profile):
-    """写回主配置，并**同步写旧键**。
+#: 主题包字段 → 平铺旧键。**单向派生表**，唯一来源就是这里。
+#:
+#: ## 为什么要有这张表
+#:
+#: 旧版把外观同时存在两处：主题包（`theme_profile`）和平铺键
+#: （`theme_mode` / `theme_preset` / `material_*` / `panel_alpha`…）。
+#: 两处都能写、都能读，谁先写谁后写决定了哪一处生效。
+#:
+#: 实测后果：`config.json` 里 `accent_custom` 出现过**三个不同的值**
+#:
+#:     平铺键        #9ec0b6      ← 用户在设置页刚改的
+#:     theme_profile #0067c0      ← 迁移那一刻的快照
+#:     DEFAULT       #0067c0
+#:
+#: 渲染路径全读主题包，所以用户改的强调色**重启后就丢了**，
+#: 而当场看着像生效（因为当场走的是平铺键那条旧路径）。
+#:
+#: ## 现在的规则
+#:
+#:     写：只写 theme_profile，「然后」用这张表把平铺键刷成同一份值
+#:     读：一律 get_profile()，不直接读平铺键
+#:
+#: 平铺键从此是**派生产物**，不是第二个真相源。保留它们只为两件事：
+#: 旧版本降级读、以及插件/测试里既有的 `cfg["theme_mode"]` 取值。
+_FLAT_KEYS = {
+    "theme_mode": "theme_mode",
+    "theme_preset": "theme_preset",
+    "accent_mode": "accent_mode",
+    "accent_custom": "accent_custom",
+    "panel_alpha": "panel_alpha",
+    "material_enabled": "material_enabled",
+    "material_type": "material_type",
+    "material_strength": "material_strength",
+    "material_saturate": "material_saturate",
+    "material_brightness": "material_brightness",
+    "material_dim": "material_dim",
+    "image_opacity": "material_image_opacity",
+}
 
-    ## 为什么要同步写旧键
+#: 主题包字段 → 平铺「候选条」旧键（降级兼容用，新代码不读）
+_LEGACY_PICKER_KEYS = {
+    "material_enabled": "picker_material_enabled",
+    "material_type": "picker_material_type",
+    "material_strength": "picker_material_strength",
+    "image_opacity": "picker_image_opacity",
+    "crop_x": "picker_crop_x",
+    "crop_y": "picker_crop_y",
+    "crop_w": "picker_crop_w",
+    "crop_h": "picker_crop_h",
+}
 
-    旧键（`theme_mode` / `theme_preset` / `material_*`）还有别的代码在读
-    （降级兼容、插件、既有测试）。只写主题包会让两边**长期不一致**：
-    用户在界面里改成午夜蓝，读旧键的代码仍看到 classic —— 表现为
-    "改了没生效"。
 
-    同步写之后，无论读新的还是读旧的，拿到的都是同一个真相。
+def sync_flat_keys(cfg):
+    """把主题包的值**单向派生**到平铺键上（就地修改）。
+
+    这是全项目唯一允许写平铺外观键的地方。任何想改外观的代码都应
+    先 `set_profile()`，由它转调本函数，而不是自己去写 `cfg["theme_mode"]`。
+
+    :return: 实际发生变化的键集合（供调用方判断要不要刷新）
     """
-    p = normalize(profile)
-    cfg["theme_profile"] = p
-    cfg["theme_mode"] = p["theme_mode"]
-    cfg["theme"] = p["theme_mode"]
-    cfg["theme_preset"] = p["theme_preset"]
-    cfg["material_enabled"] = p["material_enabled"]
-    cfg["material_type"] = p["material_type"]
-    cfg["material_strength"] = p["material_strength"]
-    cfg["material_saturate"] = p["material_saturate"]
-    cfg["material_brightness"] = p["material_brightness"]
-    cfg["material_dim"] = p["material_dim"]
-    cfg["material_image_opacity"] = p["image_opacity"]
-    cfg["panel_alpha"] = p["panel_alpha"]
+    prof = normalize(cfg.get("theme_profile"))
+    cfg["theme_profile"] = prof
+    changed = set()
+    for field, flat in _FLAT_KEYS.items():
+        value = prof.get(field)
+        if cfg.get(flat) != value:
+            changed.add(flat)
+        cfg[flat] = value
+    # `theme` 是更老的兼容键，它和 theme_mode 必须同步
+    if cfg.get("theme") != prof["theme_mode"]:
+        changed.add("theme")
+    cfg["theme"] = prof["theme_mode"]
+    return changed
+
+
+def set_profile(cfg, profile):
+    """写回主配置，并把平铺键**单向派生**出去。
+
+    ## 为什么不再"各写一份"
+
+    旧实现手工列了 11 行 `cfg["material_xxx"] = p[...]`。漏一项就分叉，
+    而且每加一个字段就得记得在这里再加一行——`accent_mode` /
+    `accent_custom` 当年就是这么漏掉的，于是强调色永远停在迁移快照。
+
+    现在改成查 `_FLAT_KEYS` 表，字段增减只需改一处。
+    """
+    cfg["theme_profile"] = normalize(profile)
+    sync_flat_keys(cfg)
     return cfg
 
 

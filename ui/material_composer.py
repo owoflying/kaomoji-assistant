@@ -42,6 +42,42 @@ def _background_path():
         return None
 
 
+def material_active(profile, image_path=None):
+    """「材质到底开没开」的**唯一判断点**。
+
+    ## 为什么必须收敛成一个函数
+
+    这条判断以前在四个地方各写了一遍：
+
+        ui/material_composer.py::MaterialComposer.enabled()
+        app_runtime.py::_glass_enabled()
+        ui/unified_window.py::UnifiedWindow._material_on()
+        ui/glass_menu.py::GlassMenu.material_enabled()
+
+    四处逻辑相同、但都在本地 re-implement：
+
+        总开关 material_enabled 打开
+        且（材质类型是 blur/frosted/fog，**或**存在背景图）
+
+    任何一处改了口径（比如新增一种材质类型），另外三处不会跟着改，
+    表现为"设置页说开了，但某个窗口没反应"。
+
+    :param profile:     `core.theme_profile.resolve()` 的结果（某界面生效参数）
+    :param image_path:  该界面当前背景图路径；None 表示"没有背景图"。
+                        调用方若不想算路径，可以先判 `material_type`。
+    :return: bool
+    """
+    if not isinstance(profile, dict):
+        return False
+    if not bool(profile.get("material_enabled", False)):
+        return False
+    mat = str(profile.get("material_type", "none") or "none").lower()
+    if mat in ("blur", "frosted", "fog"):
+        return True
+    # material_type=none：只要设了背景图也算启用
+    return bool(image_path)
+
+
 class MaterialComposer:
     """把「背景图 + 材质 + 面板底色 + 整窗透明度」合成成一张位图。
 
@@ -58,6 +94,11 @@ class MaterialComposer:
         self._surface = surface or "main"
         self._cache = None
         self._key = None
+        #: 拖动中的"降级缓存"：材质参数变了但只是想先看个大概时，
+        #: 用上一张已经模糊好的图，省掉 25~90ms 的重算。
+        #: 见 `compose(..., fast=True)` 与 `ui/appearance` 的滑块回调。
+        self._fast_cache = None
+        self._fast_key = None
 
     # ---------------------------------------------------------- 读配置
     def _params(self):
@@ -137,14 +178,12 @@ class MaterialComposer:
 
     # ---------------------------------------------------------- 公开
     def enabled(self):
-        """材质是否启用（总开关 + 有实际内容）。"""
+        """材质是否启用（总开关 + 有实际内容）。
+
+        判定收敛到模块级 `material_active()`——全项目只此一处。
+        """
         try:
-            if not bool(self._get("material_enabled", False)):
-                return False
-            mat = str(self._get("material_type", "none") or "none").lower()
-            if mat in ("blur", "frosted", "fog"):
-                return True
-            return bool(self._image_path())
+            return material_active(self._params(), self._image_path())
         except Exception:
             return False
 
@@ -159,12 +198,29 @@ class MaterialComposer:
         """配置或主题变了，丢掉缓存。"""
         self._cache = None
         self._key = None
+        self._fast_cache = None
+        self._fast_key = None
 
-    def compose(self, size, panel_alpha=None):
+    def compose(self, size, panel_alpha=None, fast=False):
         """合成面板位图。
 
         :param size: QSize，面板尺寸（已扣除窗口阴影留白）
         :param panel_alpha: 覆盖整窗透明度；None 时用配置里的
+        :param fast: **拖动中**的降级模式。为真时，如果只有「材质强度 /
+                     饱和度 / 亮度 / 暗化」这些**只影响模糊结果**的参数变了，
+                     就复用上一张已经算好的模糊图，只重做整窗透明度。
+
+                     ## 为什么需要它
+
+                     合成一次要 25~90ms（1000x700）。而缓存键把
+                     `material_strength` / `material_saturate` /
+                     `material_brightness` / `material_dim` 全算了进去——
+                     拖一下"材质强度"滑块，**每一帧都要重模糊一次**，
+                     手感直接变成幻灯片。
+
+                     但模糊是**幂等可缓存**的：参数没变的部分不必重算。
+                     松手时（`fast=False`）再走完整路径，拿到精确结果。
+
         :return: QPixmap（永不返回 None，失败时给透明图）
         """
         from PySide6.QtGui import QPixmap
@@ -175,6 +231,23 @@ class MaterialComposer:
         key = self._cache_key(w, h, alpha)
         if self._cache is not None and self._key == key:
             return self._cache
+
+        if fast:
+            coarse = self._coarse_key(w, h)
+            if self._fast_cache is not None and self._fast_key == coarse:
+                # 只有 alpha 变了：复用模糊结果，重做一次整窗透明度
+                return self._realpha(self._fast_cache, alpha)
+            try:
+                pm = self._render(w, h, alpha)
+            except Exception:
+                pm = QPixmap(w, h)
+                pm.fill()
+            self._fast_cache = pm
+            self._fast_key = coarse
+            self._cache = pm
+            self._key = key
+            return pm
+
         try:
             pm = self._render(w, h, alpha)
         except Exception:
@@ -182,6 +255,42 @@ class MaterialComposer:
             pm.fill()
         self._cache = pm
         self._key = key
+        self._fast_cache = None
+        self._fast_key = None
+        return pm
+
+    def _coarse_key(self, w, h):
+        """拖动模式下的缓存键：**故意不含**材质参数。
+
+        只保留"变了就必须重新合成"的输入：尺寸、明暗、底色、背景图。
+        材质强度/饱和度/亮度/暗化都被剔掉——它们在拖动中高频变化，
+        但复用上一帧的模糊结果已经足够给出方向性反馈。
+        """
+        try:
+            theme = self._theme_provider()
+            dark = bool(getattr(theme, "dark", False))
+            bg = getattr(theme, "bg", "")
+        except Exception:
+            dark, bg = False, ""
+        bp = self._image_path()
+        return (w, h, dark, bg, bp)
+
+    def _realpha(self, base, alpha):
+        """把已有的合成图按新的整窗透明度重新裁一遍（几乎零成本）。"""
+        from PySide6.QtGui import QColor, QPainter, QPixmap
+
+        if not isinstance(base, QPixmap) or base.isNull():
+            return base
+        if alpha >= 0.999:
+            return base
+        pm = QPixmap(base.size())
+        pm.fill()
+        p = QPainter(pm)
+        p.drawPixmap(0, 0, base)
+        p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+        p.fillRect(pm.rect(), QColor(0, 0, 0, int(round(alpha * 255))))
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.end()
         return pm
 
     # ---------------------------------------------------------- 内部

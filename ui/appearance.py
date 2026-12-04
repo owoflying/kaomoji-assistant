@@ -31,7 +31,6 @@ APPEARANCE_KEYS = frozenset({
     "material_saturate", "material_brightness",
     "crop_x", "crop_y", "crop_w", "crop_h",
 })
-
 #: 材质类型的合法值
 MATERIAL_TYPES = ("none", "blur", "frosted", "fog")
 
@@ -74,21 +73,46 @@ def _clamp(key, value):
 
 
 class AppearanceState:
-    """外观设置的一份快照（纯数据，便于比较与测试）。"""
+    """外观设置的一份快照（纯数据，便于比较与测试）。
 
-    __slots__ = ("theme_mode", "theme_preset", "accent_mode", "accent_custom",
-                 "panel_alpha", "opacity", "material_enabled", "material_type",
-                 "material_strength", "material_image_opacity", "material_dim",
-                 "material_saturate", "material_brightness",
-    "crop_x", "crop_y", "crop_w", "crop_h",
-                 # 主窗口背景图的裁切区域（相对比例）
-                 "crop_x", "crop_y", "crop_w", "crop_h",
-                 # 候选条独立外观
-                 "picker_material_enabled", "picker_use_own_image",
-                 "picker_material_type", "picker_material_strength",
-                 "picker_image_opacity",
-                 "picker_crop_x", "picker_crop_y",
-                 "picker_crop_w", "picker_crop_h")
+    ## `__slots__` 现在由代码生成，不再手写
+
+    旧版是手抄的 30 项列表，而且 `crop_x/y/w/h` **被写了两遍**
+    （第 13~16 项和第 17~20 项完全相同）。重复本身无害（`setattr`
+    幂等），但它说明这份列表是"想起来一个加一个"攒出来的——
+    同一个字段既在主题包里、又在平铺键里、又在这里，三处各列一遍，
+    任何一处漏掉就是"这个选项改了没反应"。
+
+    现在拆成三段再从同一份来源拼出来：
+
+        _TOPIC_FIELDS   主题相关（明暗/配色/强调色）
+        _NUMERIC_FIELDS 数值项（透明度/材质参数/裁切），键必须出现在 `_DEFAULTS`
+        _PICKER_FIELDS  候选条降级兼容的旧键
+
+    拼装时会断言"没有重复"，重复了直接报错——比静默多一项好。
+    """
+
+    #: 主题相关字段（顺序即快照顺序）
+    _TOPIC_FIELDS = (
+        "theme_mode", "theme_preset", "accent_mode", "accent_custom",
+        "panel_alpha", "opacity", "material_enabled", "material_type",
+    )
+    #: 数值字段：必须都在 `_DEFAULTS` 里有默认值与范围
+    _NUMERIC_FIELDS = (
+        "material_strength", "material_image_opacity", "material_dim",
+        "material_saturate", "material_brightness",
+        "crop_x", "crop_y", "crop_w", "crop_h",
+    )
+    #: 候选条独立外观（旧平铺键，仅降级兼容）
+    _PICKER_FIELDS = (
+        "picker_material_enabled", "picker_use_own_image",
+        "picker_material_type", "picker_material_strength",
+        "picker_image_opacity",
+        "picker_crop_x", "picker_crop_y",
+        "picker_crop_w", "picker_crop_h",
+    )
+
+    __slots__ = _TOPIC_FIELDS + _NUMERIC_FIELDS + _PICKER_FIELDS
 
     def __init__(self, **kw):
         for name in self.__slots__:

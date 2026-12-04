@@ -1,50 +1,43 @@
-"""主题的唯一权威源。
+"""主题变化的分发总线（**不再持有配置副本**）。
 
-## 为什么需要这个类
+## 这个类现在只做一件事
 
-重构前，主题状态散落在**五处**，各自维护一份副本：
-
-    app._applied_style      全局 QSS 字符串（幂等判据）
-    app.theme_obj           当前 Theme 对象
-    app._kao_theme_obj      给 tooltip 的 Theme 副本
-    unified.theme           主窗口自己的 Theme
-    unified._theme_signature 主窗口的指纹
-    picker._theme_obj       候选条自己的 Theme 缓存
-
-而且有**两条不同的应用路径**：
-
-    正式：apply_settings → _apply_theme_with_fade → _apply_config_now
-    预览：_preview_theme_palette → 手动改 unified.theme / picker._theme_obj
-
-预览路径绕过了主窗口的 `_apply_config_now`，于是必然出现状态不同步。
-用户看到的现象就是"切换自定义主题有概率生效"——取决于某次
-`_apply_app_theme` 是否因为 QSS 串相同而被幂等短路。
-
-## 设计
+    把「色板变了」这条消息广播出去，并缓存上一份算好的色板。
 
     ThemeController
-      state: config + preview_palette     ← 唯一的真相
-      current() -> Theme                  ← 所有人都从这里取
-      set_config(cfg)                     ← 正式变更
-      set_preview(palette)                ← 预览（不落盘）
-      clear_preview()                     ← 退出预览
-      subscribe(cb)                       ← 主题变化时通知
+      set_config(cfg)    ← 只是把 cfg 转给 rebuild，**不存副本**
+      preview(palette)   ← 编辑器预览，不落盘
+      current() -> Theme
+      subscribe(cb)
 
-所有窗口订阅 `on_change`，不再各自缓存 Theme。预览和正式走同一条
-`_notify()` 路径，只是数据来源不同——从根本上消除两条路径的分叉。
+## 历史：它曾经是"第二个真相源"
 
-## 线程
+旧版这里有 `self._config = dict(config)`，并且在 `rebuild()` 里
+手工把 `theme_profile` 的值再抄一遍到 `cfg` 上——因为当时
+`build_theme()` 读的是平铺键，而真正的数据在主题包里。
 
-只在 GUI 主线程使用。`_notify()` 直接同步调用订阅者，
-因为换肤本身必须在主线程做（Qt 控件约束）。
+问题在于：**这个"抄一遍"只发生在 controller 内部**。
+任何绕过 controller 直接调 `build_theme(cfg)` 的地方
+（`about_page` / `home_page` / `settings_page` 都在直接调）
+拿到的仍然是平铺键的值，于是出现：
+
+    外观页显示 dark → resolve() 也是 dark
+    但主窗口和托盘菜单停在浅色 → 「必须重启才恢复正常」
+
+这个 bug 在 `theme_profile.get_profile()` 里修好了（它现在会把
+平铺键单向同步过去），所以 controller 里那一段抄写是**多余且危险**
+的第二套规则——两处都做同一件事，早晚会分叉。
+
+现在删掉，只保留"转发 + 广播"。
 """
 from PySide6.QtCore import QObject, Signal, Slot
 
 
 class ThemeController(QObject):
-    """主题的唯一权威源。
+    """主题变化的分发总线。
 
-    :param config: 初始配置 dict（会被复制，不直接持有调用方的对象）
+    :param config: 初始配置 dict。**只读，不复制、不持有**——
+                   真相始终是调用方传进来的那一份（AppRuntime.config）
 
     ## 信号
 
@@ -57,7 +50,9 @@ class ThemeController(QObject):
 
     def __init__(self, config=None, parent=None):
         super().__init__(parent)
-        self._config = dict(config or {})
+        #: ⚠ 不复制。config 由 AppRuntime 原地 clear+update，身份不变，
+        #: 所以这里拿到的永远是当前值。存副本反而会过期。
+        self._config = config if config is not None else {}
         #: 预览色板；None 表示"不在预览态"
         self._preview = None
         #: 最近一次构建出的色板，供 current() 快速返回
@@ -68,8 +63,16 @@ class ThemeController(QObject):
 
     # ---------------------------------------------------------------- 状态
     def config(self):
-        """当前配置的**副本**（防止外部误改内部状态）。"""
+        """当前配置的**浅拷贝**（只读用途）。
+
+        调用方要改配置请走 AppRuntime.apply_settings，不要改这里。
+        """
         return dict(self._config)
+
+    def bind_config(self, config):
+        """换绑到另一份权威配置字典（AppRuntime 重建时用）。"""
+        self._config = config if config is not None else {}
+        self.rebuild()
 
     @property
     def previewing(self):
@@ -93,14 +96,24 @@ class ThemeController(QObject):
 
     # ---------------------------------------------------------------- 变更
     def set_config(self, config, notify=True):
-        """更新配置（正式应用）。退出预览态。"""
-        self._config = dict(config or {})
+        """配置变了，重算色板（退出预览态）。
+
+        ⚠ 这里**不保存** `config`。调用方传的是 AppRuntime 的权威字典；
+        存下来就成了第二份副本，而 AppRuntime 之后会原地更新它，
+        副本立刻过期——旧版正是这么产生「读到旧值」的。
+        """
+        if config is not None:
+            self._config = config
         self._preview = None
         self.rebuild(notify=notify)
 
     def update_config(self, **kwargs):
-        """原地更新若干配置键（不退出预览，用于明暗切换等）。"""
-        self._config.update(kwargs)
+        """原地更新若干配置键到**绑定字典**上（不退出预览）。
+
+        只用于「明暗跟随系统」这种不需要落盘的瞬时切换。
+        """
+        if isinstance(self._config, dict):
+            self._config.update(kwargs)
         self.rebuild()
 
     def set_preview(self, palette):
@@ -126,43 +139,36 @@ class ThemeController(QObject):
     def rebuild(self, notify=True):
         """按当前 state 重新构建色板，并按需广播。
 
-        ## 必须从**主题包**取明暗/配色，不能读平铺旧键
+        ## 明暗/配色的来源
 
-        `core.theme_profile` 确立为唯一真相后，`build_theme(cfg)` 仍会
-        优先看平铺的 `theme_mode`。而实际生效的配置在
-        `cfg["theme_profile"]["theme_mode"]` 里——两者可能不一致
-        （用户数据里就有 `theme_mode: light` + `theme_profile.theme_mode: dark`
-        同时存在的情况）。
+        一律走 `theme_profile.get_profile()`。它会做三件事：
+        迁移旧键 → 归一化 → **把结果单向同步回平铺键**。
 
-        之前的后果：外观页下拉框显示 dark、`resolve()` 也是 dark，
-        但 controller 读出 light，主窗口和托盘菜单都停在浅色，
-        **必须重启才恢复正常**（重启后走的是另一条初始化路径）。
-
-        现在先把主题包的值铺到 `cfg` 上，再交给 `build_theme`，
-        保证 controller 和其他所有读取方看到的是同一份真相。
+        所以这里不需要（也不该）再自己抄一遍——那会造成第二套规则，
+        而两套规则的分歧正是「外观页显示 dark、主窗口还停在浅色」
+        这类 bug 的来源。
         """
         from ui.theme_manager import build_theme
 
-        cfg = dict(self._config)
-        # 以主题包为准（迁移/归一都在 get_profile 内部完成）
+        # 不复制 config：build_theme 只读，而且 get_profile 会就地
+        # 同步平铺键（这份同步必须落到权威字典上才有效）。
+        cfg = self._config if isinstance(self._config, dict) else {}
         try:
             from core.theme_profile import get_profile
 
-            prof = get_profile(cfg)
-            cfg["theme_mode"] = prof.get("theme_mode", cfg.get("theme_mode"))
-            cfg["theme"] = cfg["theme_mode"]
-            cfg["theme_preset"] = prof.get("theme_preset",
-                                           cfg.get("theme_preset"))
+            get_profile(cfg)
         except Exception:
             pass
 
         # 预览态：色板来自编辑器，不走磁盘
         preview = None
+        build_cfg = cfg
         if self._preview is not None:
-            cfg["theme_preset"] = "custom"
+            build_cfg = dict(cfg)
+            build_cfg["theme_preset"] = "custom"
             preview = self._preview
 
-        theme = build_theme(cfg, preview_palette=preview)
+        theme = build_theme(build_cfg, preview_palette=preview)
         self._palette = dict(theme._palette) if hasattr(theme, "_palette") \
             else self._palette_from(theme)
 

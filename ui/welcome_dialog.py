@@ -456,6 +456,7 @@ class WelcomeDialog(QDialog):
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
         from core import backup, runtime
+        from ui.backup_dialog import ask_categories
 
         path, _f = QFileDialog.getOpenFileName(
             self, "选择备份包", "", "Kaomoji 备份包 (*.zip)")
@@ -467,65 +468,56 @@ class WelcomeDialog(QDialog):
             QMessageBox.warning(self, "无法导入", msg)
             return
 
-        # 展示内容摘要后二次确认——这是会覆盖刚生成配置的操作
-        lines = []
+        # 勾选要还原哪几类（与设置页的迁移功能共用同一个对话框）
         try:
-            created = manifest.get("created_at", "?")
-            lines.append("备份创建于：%s" % created)
-            lines.append("")
-            for label, n, size in backup.summarize(manifest):
-                lines.append("  · %s：%d 项（%s）"
-                             % (label, n, backup.human_size(size)))
+            info = backup.manifest_by_category(manifest)
         except Exception:
-            pass
-        lines.append("")
+            info = {}
+        created = manifest.get("created_at") or "?"
+        ctx = "备份创建于：%s" % created
         if self._preview:
-            lines.append("⚠ 当前是**预览模式**，不会真的写入任何数据。")
-        else:
-            lines.append("导入会覆盖当前的默认设置。确定继续？")
-
-        box = QMessageBox(self)
-        box.setWindowTitle("从备份导入")
-        box.setIcon(QMessageBox.Question)
-        box.setText("要用这个备份替换当前设置吗？" if not self._preview
-                    else "（预览）这里会导入这个备份")
-        box.setInformativeText("\n".join(lines))
-        yes = box.addButton("导入" if not self._preview else "演示导入",
-                            QMessageBox.AcceptRole)
-        box.addButton("取消", QMessageBox.RejectRole)
-        box.exec()
-        if box.clickedButton() is not yes:
+            ctx += "　（预览模式：不会真的写入）"
+        cats = ask_categories(
+            info, mode="import", context=ctx,
+            theme=getattr(self, "_theme", None), parent=self)
+        if cats is None:
             return
 
-        # ---- 预览：只演练，不写盘 ----
+        # 预览：只演练，不写盘
         if self._preview:
-            self._preview_import_result(path, manifest)
+            self._preview_import_result(path, manifest, cats)
             return
 
-        ok, msg, detail = backup.import_all(path, runtime.app_data_dir())
+        ok, msg, detail = backup.import_all(
+            path, runtime.app_data_dir(), categories=cats)
         if not ok:
             QMessageBox.warning(self, "导入失败", msg)
             return
 
         # 把导入后的设置同步到界面
         self._sync_after_import()
+        written = (detail or {}).get("written") or []
         self._import_hint.setText(
             "已导入 %d 个文件。热键和外观已按备份更新。"
-            % len((detail or {}).get("written", [])))
+            % len(written))
         QMessageBox.information(
             self, "导入完成",
             "%s。\n\n热键和外观已更新；使用记录、训练数据等会在"
             "下次启动后生效。" % msg)
 
-    def _preview_import_result(self, path, manifest):
+    def _preview_import_result(self, path, manifest, categories=None):
         """预览模式下报告"真实导入会做什么"，不做任何写入。
 
         只读 manifest，不碰磁盘——连"能还原几个文件"都是按清单统计的，
         这样预览在任何情况下都不会改变用户数据。
+
+        :param categories: 用户在勾选对话框里选的分类（None = 全部）。
+                           预览要如实反映"只还原这几类"的效果，
+                           不能还按整个包来报数。
         """
         from PySide6.QtWidgets import QMessageBox
 
-        will_write = self._preview_import_files(manifest)
+        will_write = self._preview_import_files(manifest, categories)
         lines = ["真实导入会还原以下文件（本次为预览，未写入）：", ""]
         for p in will_write[:12]:
             lines.append("  · %s" % p)
@@ -536,16 +528,24 @@ class WelcomeDialog(QDialog):
             self, "预览：导入效果",
             "共 %d 个文件。\n\n%s" % (len(will_write), "\n".join(lines)))
 
-    def _preview_import_files(self, manifest):
+    def _preview_import_files(self, manifest, categories=None):
         """预览分支的**纯逻辑部分**：算出"会还原哪些文件"并更新提示。
 
         单独拆出来是为了可测——`_preview_import_result()` 里有
         模态弹窗，测试里点了会阻塞，没法自动化验证"不写盘"。
+
+        :param categories: 只统计这些分类（None = 全部）。
         """
+        from core import backup
+
+        want = backup.normalize_categories(categories)
         files = (manifest or {}).get("files", []) or []
         will_write = [str(f.get("path", "?")) for f in files
                       if str(f.get("path", "")).replace("\\", "/")
                       != "manifest.json"]
+        if categories is not None:
+            will_write = [p for p in will_write
+                          if backup._category_of(p) in want]
         self._import_hint.setText(
             "（预览）这个备份包含 %d 个文件，真实导入会还原它们。"
             "当前没有任何写入。" % len(will_write))

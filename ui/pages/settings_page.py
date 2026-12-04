@@ -378,22 +378,30 @@ class SettingsPage(QWidget):
         root.setSpacing(10)
 
         tip = QLabel(
-            "导出会打包：设置、外观配置（含背景图）、AI 训练数据、"
-            "使用记录、自定义颜文字与快捷短语、插件设置。\n"
-            "崩溃日志和本机版本标记不会包含在内。")
+            "可迁移的内容分 6 类：设置、外观、AI 训练数据、使用记录、"
+            "自定义内容、插件设置。\n"
+            "点导出/导入后**先勾选要动哪几类**——没勾的不会被读取，"
+            "也不会被写入。\n"
+            "崩溃日志、本机版本标记这类只对当前机器有意义的东西不会包含在内。")
         tip.setObjectName("Caption")
         tip.setWordWrap(True)
         root.addWidget(tip)
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.backup_export_btn = QPushButton("导出全部数据…")
+        self.backup_export_btn = QPushButton("导出数据…")
         self.backup_export_btn.setMinimumHeight(32)
+        self.backup_export_btn.setToolTip(
+            "选择要导出的分类后打包成一个 zip。\n"
+            "包内是普通文件，可以用资源管理器直接打开查看。")
         self.backup_export_btn.clicked.connect(self._on_export_data)
         row.addWidget(self.backup_export_btn)
 
         self.backup_import_btn = QPushButton("从备份导入…")
         self.backup_import_btn.setMinimumHeight(32)
+        self.backup_import_btn.setToolTip(
+            "先选择备份包，再勾选要还原哪几类。\n"
+            "未勾选的分类保持本机现状；被覆盖的文件会自动备份一份。")
         self.backup_import_btn.clicked.connect(self._on_import_data)
         row.addWidget(self.backup_import_btn)
         row.addStretch(1)
@@ -407,10 +415,31 @@ class SettingsPage(QWidget):
         return card
 
     def _on_export_data(self):
-        """导出：选路径 → 打包 → 提示结果（并把路径复制到剪贴板）。"""
+        """导出：勾选内容 → 选路径 → 打包 → 报告实际写入了什么。"""
         from PySide6.QtWidgets import QFileDialog
 
         from core import backup, runtime
+        from ui.backup_dialog import ask_categories
+
+        data_dir = runtime.app_data_dir()
+        try:
+            info = backup.survey(data_dir)
+        except Exception as e:
+            self.backup_status.setText("无法读取数据目录：%r" % (e,))
+            return
+
+        if not any((v or {}).get("count") for v in info.values()):
+            self.backup_status.setText(
+                "本机还没有可导出的数据（用一段时间后再来试试）。")
+            return
+
+        cats = ask_categories(
+            info, mode="export",
+            context="数据来自：%s" % data_dir,
+            theme=getattr(self, "_theme", None),
+            parent=self.window())
+        if cats is None:
+            return                     # 用户取消，什么都不做
 
         try:
             default = os.path.join(
@@ -419,7 +448,7 @@ class SettingsPage(QWidget):
             default = backup.default_name()
 
         path, _f = QFileDialog.getSaveFileName(
-            self, "导出全部数据", default, "Kaomoji 备份包 (*.zip)")
+            self, "导出数据", default, "Kaomoji 备份包 (*.zip)")
         if not path:
             return
         if not path.lower().endswith(".zip"):
@@ -439,7 +468,7 @@ class SettingsPage(QWidget):
             except Exception:
                 pass
             ok, msg, manifest = backup.export_all(
-                runtime.app_data_dir(), path, app_version=version)
+                data_dir, path, app_version=version, categories=cats)
         finally:
             self.backup_export_btn.setEnabled(True)
 
@@ -447,14 +476,15 @@ class SettingsPage(QWidget):
             self.backup_status.setText("导出失败：%s" % msg)
             return
 
-        # 摘要：让用户确认"该带的都带了"
-        parts = []
+        # 报告**包内实际内容**（而不是"用户勾了什么"）——
+        # 勾了但本机没有数据的分类可能被跳过，以实际打包结果为准。
+        lines = []
         try:
             for label, n, size in backup.summarize(manifest):
-                parts.append("%s %d 项" % (label, n))
+                lines.append("  · %s：%d 项（%s）"
+                             % (label, n, backup.human_size(size)))
         except Exception:
             pass
-        detail = ("，".join(parts) + "。") if parts else ""
         try:
             from PySide6.QtGui import QGuiApplication
 
@@ -462,13 +492,15 @@ class SettingsPage(QWidget):
         except Exception:
             pass
         self.backup_status.setText(
-            "已导出到：%s\n%s（路径已复制到剪贴板）" % (path, detail))
+            "已导出到：%s\n%s\n（路径已复制到剪贴板）"
+            % (path, "\n".join(lines) if lines else msg))
 
     def _on_import_data(self):
-        """导入：选包 → 检查并展示摘要 → 二次确认 → 还原。"""
+        """导入：选包 → 勾选要还原的项 → 二次确认 → 还原 → 报告实际写入。"""
         from PySide6.QtWidgets import QFileDialog, QMessageBox
 
         from core import backup, runtime
+        from ui.backup_dialog import ask_categories
 
         path, _f = QFileDialog.getOpenFileName(
             self, "选择备份包", "", "Kaomoji 备份包 (*.zip)")
@@ -480,27 +512,41 @@ class SettingsPage(QWidget):
             QMessageBox.warning(self, "无法导入", msg)
             return
 
-        # 展示包内容，让用户知道会覆盖什么
-        lines = []
+        # 包里有什么 —— 按分类聚合成与导出侧同构的结构，
+        # 这样两边对话框的"文件数/体积/文件名"完全一致。
         try:
-            lines.append("创建时间：%s" % manifest.get("created_at", "?"))
-            ver = manifest.get("app_version") or ""
-            if ver:
-                lines.append("导出版本：%s" % ver)
-            lines.append("")
-            lines.append("包含内容：")
-            for label, n, size in backup.summarize(manifest):
-                lines.append("  · %s：%d 项（%s）"
-                             % (label, n, backup.human_size(size)))
+            info = backup.manifest_by_category(manifest)
         except Exception:
-            pass
-        lines.append("")
-        lines.append("导入会**覆盖**当前数据（会先自动备份一份）。确定继续？")
+            info = {}
+
+        created = manifest.get("created_at") or "?"
+        ver = manifest.get("app_version") or ""
+        ctx = "备份创建于：%s" % created
+        if ver:
+            ctx += "　导出版本：%s" % ver
+
+        cats = ask_categories(
+            info, mode="import", context=ctx,
+            theme=getattr(self, "_theme", None),
+            parent=self.window())
+        if cats is None:
+            return
+
+        # 二次确认：把"即将覆盖哪几类"再列一遍
+        will = [backup.category_label(c) for c in cats]
+        n_total = sum(int((info.get(c) or {}).get("count") or 0) for c in cats)
+        lines = [
+            "将还原 %d 类：%s" % (len(will), "、".join(will)),
+            "共 %d 个文件。" % n_total,
+            "",
+            "这 %d 类会被备份里的内容**覆盖**；未勾选的分类保持本机现状。" % len(will),
+            "导入前会自动把将被覆盖的现有文件备份一份。",
+        ]
 
         box = QMessageBox(self)
         box.setWindowTitle("确认导入")
         box.setIcon(QMessageBox.Warning)
-        box.setText("即将用这个备份替换当前数据")
+        box.setText("即将用备份内容覆盖选中的分类")
         box.setInformativeText("\n".join(lines))
         yes = box.addButton("导入", QMessageBox.AcceptRole)
         box.addButton("取消", QMessageBox.RejectRole)
@@ -515,7 +561,7 @@ class SettingsPage(QWidget):
 
             QApplication.processEvents()
             ok, msg, detail = backup.import_all(
-                path, runtime.app_data_dir())
+                path, runtime.app_data_dir(), categories=cats)
         finally:
             self.backup_import_btn.setEnabled(True)
 
@@ -524,15 +570,31 @@ class SettingsPage(QWidget):
             QMessageBox.warning(self, "导入失败", msg)
             return
 
+        # 报告**实际写入了什么**（含被跳过的部分）
+        written = (detail or {}).get("written") or []
+        skipped_cat = (detail or {}).get("skipped_category") or []
         extra = ""
         bk = (detail or {}).get("backup_dir") or ""
         if bk:
             extra = "\n原数据已备份到：%s" % bk
-        self.backup_status.setText(
-            "%s。**请重启程序**让所有设置生效。%s" % (msg, extra))
+
+        report = ["已还原 %d 个文件：" % len(written)]
+        for rel in written:
+            report.append("  · %s" % rel)
+        if skipped_cat:
+            report.append("")
+            report.append("以下 %d 个文件因为没勾选而跳过："
+                          % len(skipped_cat))
+            for rel in skipped_cat[:8]:
+                report.append("  · %s" % rel)
+            if len(skipped_cat) > 8:
+                report.append("  … 还有 %d 个" % (len(skipped_cat) - 8))
+
+        self.backup_status.setText("\n".join(report) + extra)
         QMessageBox.information(
             self, "导入完成",
-            "%s。\n\n请重启程序，让所有设置与外观生效。%s" % (msg, extra))
+            "%s。\n\n请重启程序，让所有设置与外观生效。%s"
+            % (msg, extra))
 
     # ---------- 子控件工厂 ----------
     def _section_title(self, text):
@@ -1054,9 +1116,11 @@ class SettingsPage(QWidget):
             self._capturing = False
             return
         self._pynput = pynput_kb
-        self._listener = pynput_kb.Listener(
-            on_press=self._on_cap_press, on_release=self._on_cap_release
-        )
+        # 只挂 on_press：录制是"按下即完成"，不需要监听松开。
+        # 旧版这里挂了 `on_release=self._on_cap_release`，而那个方法是空的
+        # `pass`——等于每次松手都白跑一次回调，还容易让人以为松开时
+        # 有什么逻辑（实际上热键录制的语义就是取 keydown）。
+        self._listener = pynput_kb.Listener(on_press=self._on_cap_press)
         self._listener.start()
         # 全局热键必须在录制期间停用：热键走 RegisterHotKey，录制时按下的正是它，
         # 不停的话每按一次都会顺手把候选条弹出来盖住设置页。
@@ -1160,9 +1224,6 @@ class SettingsPage(QWidget):
             # 这里吞掉并留一条日志，宁可漏一个键也别让录制整体失效。
             from core.applog import append_log
             append_log("warn", "hotkey", "录制热键时解析按键失败")
-
-    def _on_cap_release(self, key):
-        pass
 
     # ---------- 应用 ----------
     def _on_uia_toggled(self, checked):

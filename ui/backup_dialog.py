@@ -1,0 +1,290 @@
+"""导入 / 导出的内容选择对话框：看清楚要动哪些数据，再逐项勾选。
+
+## 为什么需要这个对话框
+
+原来的「数据迁移」只有两个按钮：导出全部、从备份导入全部。
+
+    · 用户看不到**具体会带上什么**——只有一句"设置、外观、AI 训练数据…"
+      的笼统描述，和导入时一个按分类聚合的摘要
+    · 一个也挑不了——想只迁移自定义颜文字，只能把整套 AI 训练权重、
+      背景图、插件配置一起带过去
+    · 反过来，导入别人的备份时没法避开"AI 训练数据"这类**因人而异**的东西
+      （它带着备份主人的用词习惯，换个人用反而更不准）
+
+这个对话框把"动哪些数据"变成一个可以逐项确认的清单：
+
+    每一行 = 一个分类（设置 / 外观 / AI 训练数据 / 使用记录 / 自定义内容 / 插件设置）
+    每行显示 = 文件数 + 体积 + 具体文件名 + "这是什么" + "勾上会怎样"
+    顶部 = 全选 / 全不选 / 反选
+    底部 = 「共 N 项，X MB」实时汇总 + 主按钮（禁用条件与原因）
+
+## 两个方向共用同一套界面
+
+导出和导入的取舍逻辑是对称的：导出是"从本机挑几类打进包"，
+导入是"从包里挑几类写进本机"。所以两边用同一个对话框，
+只是数据源（本机 vs 备份包）和按钮文案不同。
+
+这样做还有个好处：**用户看到的分类描述是完全一致的**，
+不会出现"导出时叫 AI 训练数据、导入时叫学习数据"这种错位。
+
+## 关于禁用
+
+没有任何一项可选时主按钮禁用，并且**把原因写在按钮旁边**。
+以前这类对话框的常见毛病是按钮灰着但不说为什么，用户只能一个个试。
+"""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+)
+
+from core import backup
+
+
+class BackupSelectDialog(QDialog):
+    """选择要导出/导入的分类。
+
+    :param info:      `{分类id: {"count": n, "size": bytes, "files": [...]}}`
+    :param mode:      "export" 或 "import"，只影响文案
+    :param preselected: 初始勾选的分类（None = 本机有数据的全选）
+    :param context:   顶部的一句上下文（如备份创建时间 / 本机数据目录）
+    :param theme:     Theme 对象；None 时自己去取
+    """
+
+    def __init__(self, info, mode="export", preselected=None, context="",
+                 theme=None, parent=None, on_items_changed=None):
+        super().__init__(parent)
+        self._info = info or {}
+        self._mode = mode
+        self._boxes = {}
+        self._on_items_changed = on_items_changed
+        self.setWindowTitle("选择要导出的内容" if mode == "export"
+                            else "选择要导入的内容")
+        self.setMinimumWidth(560)
+        self.setModal(True)
+
+        if theme is None:
+            try:
+                from ui.window_material_mixin import surface_theme
+
+                theme, _p = surface_theme("dialog")
+            except Exception:
+                theme = None
+        self._theme = theme
+        if theme is not None:
+            try:
+                self.setStyleSheet(theme.style_sheet())
+            except Exception:
+                pass
+
+        self._build(context, preselected)
+
+    # ------------------------------------------------------------ 构建
+    def _build(self, context, preselected):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        intro = QLabel(
+            "选择要包含的内容。取消勾选的项**不会被读取，也不会被写入**。"
+            if self._mode == "export" else
+            "选择要还原的内容。未勾选的项**不会改动本机现有数据**。")
+        intro.setObjectName("Caption")
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+
+        if context:
+            ctx = QLabel(context)
+            ctx.setObjectName("Caption")
+            ctx.setWordWrap(True)
+            root.addWidget(ctx)
+
+        # ---- 顶部操作条 ----
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        for text, fn in (("全选", lambda: self._set_all(True)),
+                         ("全不选", lambda: self._set_all(False)),
+                         ("反选", self._invert)):
+            b = QPushButton(text)
+            b.setMinimumHeight(28)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        bar.addStretch(1)
+        root.addLayout(bar)
+
+        # ---- 分类清单（可滚动）----
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setMinimumHeight(300)
+
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 6, 0)
+        body_lay.setSpacing(6)
+
+        has_any = False
+        for cat in backup.CATEGORY_ORDER:
+            item = self._info.get(cat) or {}
+            # ⚠ 不因为 count==0 就把整行砍掉。
+            #
+            # 砍掉的后果是"用户看不见这类选项"，于是他不知道自己没导的
+            # 是「压根没有」还是「被跳过了」——后者会让人以为工具漏做了事。
+            # 现在照常渲染，只是勾选框禁用并标注「（无数据）」。
+            body_lay.addWidget(self._make_row(cat, item, preselected))
+            has_any = True
+
+        if not has_any:
+            empty = QLabel("这里还没有可迁移的数据。")
+            empty.setObjectName("Caption")
+            empty.setAlignment(Qt.AlignCenter)
+            body_lay.addWidget(empty)
+        body_lay.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        # ---- 底部汇总 + 按钮 ----
+        self._summary = QLabel("")
+        self._summary.setObjectName("Caption")
+        self._summary.setWordWrap(True)
+        root.addWidget(self._summary)
+
+        self._buttons = QDialogButtonBox()
+        ok_text = "导出…" if self._mode == "export" else "导入"
+        self._ok_btn = self._buttons.addButton(ok_text, QDialogButtonBox.AcceptRole)
+        self._buttons.addButton("取消", QDialogButtonBox.RejectRole)
+        self._buttons.accepted.connect(self.accept)
+        self._buttons.rejected.connect(self.reject)
+        root.addWidget(self._buttons)
+
+        self._refresh_summary()
+
+    def _make_row(self, cat, item, preselected):
+        """一个分类一行：勾选框 + 名称 + 数量 + 说明。"""
+        card = QFrame()
+        card.setObjectName("Card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+
+        info = backup.CATEGORY_INFO.get(cat) or {}
+        count = int(item.get("count") or 0)
+        size = int(item.get("size") or 0)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+
+        box = QCheckBox(info.get("title") or backup.category_label(cat))
+        box.setObjectName("BodyText")
+        if count > 0:
+            if preselected is None:
+                box.setChecked(True)
+            else:
+                box.setChecked(cat in preselected)
+        else:
+            # 本机/包里没有这类数据：仍然显示（让用户知道"这类是空的"），
+            # 但禁用，避免勾了之后导出报错。
+            box.setChecked(False)
+            box.setEnabled(False)
+            box.setText(box.text() + "（无数据）")
+        box.toggled.connect(lambda *_a: self._refresh_summary())
+        head.addWidget(box)
+        head.addStretch(1)
+
+        stat = QLabel("%d 个文件 · %s" % (count, backup.human_size(size))
+                      if count else "无")
+        stat.setObjectName("Caption")
+        head.addWidget(stat)
+        lay.addLayout(head)
+
+        detail = info.get("detail")
+        if detail:
+            d = QLabel(detail)
+            d.setObjectName("Caption")
+            d.setWordWrap(True)
+            lay.addWidget(d)
+
+        effect = info.get("effect")
+        if effect:
+            e = QLabel("→ " + effect)
+            e.setObjectName("Caption")
+            e.setWordWrap(True)
+            lay.addWidget(e)
+
+        files = item.get("files") or []
+        if files:
+            shown = files[:4]
+            text = "、".join(shown)
+            if len(files) > len(shown):
+                text += " …等 %d 个" % len(files)
+            f = QLabel(text)
+            f.setObjectName("Caption")
+            f.setWordWrap(True)
+            f.setToolTip("\n".join(files))
+            lay.addWidget(f)
+
+        self._boxes[cat] = box
+        return card
+
+    # ------------------------------------------------------------ 状态
+    def _set_all(self, checked):
+        for box in self._boxes.values():
+            if box.isEnabled():
+                box.setChecked(bool(checked))
+
+    def _invert(self):
+        for box in self._boxes.values():
+            if box.isEnabled():
+                box.setChecked(not box.isChecked())
+
+    def selected_categories(self):
+        """勾选且**有数据**的分类（有序）。"""
+        out = []
+        for cat in backup.CATEGORY_ORDER:
+            box = self._boxes.get(cat)
+            if box is None or not box.isChecked() or not box.isEnabled():
+                continue
+            out.append(cat)
+        return out
+
+    def _refresh_summary(self):
+        cats = self.selected_categories()
+        count = size = 0
+        for cat in cats:
+            item = self._info.get(cat) or {}
+            count += int(item.get("count") or 0)
+            size += int(item.get("size") or 0)
+
+        if not cats:
+            self._summary.setText(
+                "没有勾选任何内容 — 请至少选择一项。")
+            self._ok_btn.setEnabled(False)
+        else:
+            names = "、".join(backup.category_label(c) for c in cats)
+            self._summary.setText(
+                "已选 %d 类（%s）：共 %d 个文件，%s"
+                % (len(cats), names, count, backup.human_size(size)))
+            self._ok_btn.setEnabled(count > 0)
+
+        if callable(self._on_items_changed):
+            try:
+                self._on_items_changed(cats)
+            except Exception:
+                pass
+
+
+def ask_categories(info, mode="export", preselected=None, context="",
+                   theme=None, parent=None):
+    """弹出选择框；返回选中的分类列表，取消返回 None。
+
+    ## 为什么返回 None 而不是空列表
+
+    「取消」和「一项都没选」是两件事：前者是用户放弃操作（什么都不做），
+    后者是按钮本来就禁用、到不了这里。用 None 区分，调用方就不用猜。
+    """
+    dlg = BackupSelectDialog(
+        info, mode=mode, preselected=preselected,
+        context=context, theme=theme, parent=parent)
+    if dlg.exec() != QDialog.Accepted:
+        return None
+    return dlg.selected_categories()

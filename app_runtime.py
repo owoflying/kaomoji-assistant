@@ -90,13 +90,17 @@ _LIGHT_CHANGE_KEYS = frozenset({
 def _glass_enabled(config):
     """材质开启 → 控件用玻璃样式（底色透、边框高光）。
 
-    单一判断点：材质到底有没有实际内容（开关 + 背景图/材质类型），
-    由 MaterialComposer 统一回答，避免各窗口各判一套。
+    判定收敛到 `ui.material_composer.material_active()`——全项目只此一处。
+    （这条判断曾经在四个文件里各写了一遍，任何一处改口径另外三处都不会跟，
+    表现为"设置页说开了，但某个窗口没反应"。）
     """
     try:
-        from ui.material_composer import MaterialComposer
+        from core.theme_profile import resolve
+        from ui.material_composer import material_active
+        from ui.window_material import background_path
 
-        return MaterialComposer(config or {}, lambda: None).enabled()
+        prof = resolve(config or {}, "main")
+        return material_active(prof, background_path())
     except Exception:
         return False
 
@@ -1496,47 +1500,87 @@ class AppRuntime:
             ok, msg = autostart.set_autostart(want, use_task=want and use_task)
             append_log("info" if ok else "warn", "autostart", msg)
 
-        effective_theme = resolve_theme_name(
-            self.config.get("theme_mode") or self.config.get("theme", "light"))
-        # ⚠ 新主题系统有四个相关键，任何一个变了都要走换肤。
-        # 原来只判断 "theme" in changed —— 改预设/强调色时不会重贴 QSS，
-        # 用户会以为设置没生效。
-        _THEME_KEYS = ("theme", "theme_mode", "theme_preset",
-                       "accent_mode", "accent_custom")
-        theme_changed = bool(set(_THEME_KEYS) & changed)
+        # ---------- 分流：换肤 vs 纯视觉 ----------
+        # 这两类改动的代价差一个数量级（QSS 重贴 1~2.5s vs 重绘一帧），
+        # 混在一个函数里会互相污染：见下面 `_apply_visual_settings` 的说明。
+        if self._is_theme_change(changed):
+            self._apply_theme_settings(changed)
+        else:
+            self._apply_visual_settings(changed)
 
-        # 把最新配置推给 controller —— 它是主题的唯一真相。
-        # controller 内部 rebuild 后会广播，`_on_theme_changed` 负责重绘。
+    #: 影响「主题色板」的键。任何一个变了都要走完整的换肤流程。
+    _THEME_KEYS = frozenset({
+        "theme", "theme_mode", "theme_preset", "accent_mode", "accent_custom",
+        "theme_profile",
+    })
+
+    def _is_theme_change(self, changed):
+        """这次改动是否需要重新构建色板（= 换肤）。
+
+        `theme_profile` 必须算进来：表面覆盖层（候选条独立配色）就存在
+        它里面，改候选条的主题色不会改动任何平铺键，只改这一个嵌套结构。
+        """
+        return bool(self._THEME_KEYS & changed)
+
+    def _apply_theme_settings(self, changed):
+        """**换肤路径**：重贴 QSS、重铺主窗口、同步所有窗口。
+
+        只在主题色板真的变了时才走这里。代价是 1~2.5 秒（QSS 全量重算），
+        所以必须藏进淡出过渡里，且绝不能被「拖不透明度滑块」这类
+        高频改动触发。
+
+        ## 为什么单独成函数
+
+        旧版把这些逻辑和「纯视觉改动」写在同一段直线代码里，中间用
+        `theme_changed` 拦一下、再 `return` 掉后续。结果：
+
+            if theme_changed:
+                self._apply_theme_with_fade(...)
+                return                       # ← 直接返回
+
+            ...（40 行）
+
+            if theme_changed:                # ← 永远不成立
+                self._theme_log_viewer(...)  # ← 死代码
+                self._update_system_theme_watcher()
+
+        那段 `if theme_changed` 是重构残留：真正的调用被挪进了
+        `_apply_theme_with_fade` 的分片里，这里忘了删。拆成两个函数后
+        这种「同一条件判两次、其中一次永远为假」的结构就不可能再出现。
+        """
+        # 把最新配置推给 controller —— 它负责重算色板并广播
         ctrl = getattr(self, "theme_ctrl", None)
-        if ctrl is not None and theme_changed:
+        if ctrl is not None:
             ctrl.set_config(self.config, notify=False)
 
-        # 幂等：样式串没变就不重贴（详见 _apply_theme_object 注释）
-        #
-        # ⚠ 深色↔浅色切换时，这一整套工作（本函数后续的 app 级 QSS 重贴
-        # ≈1 秒 + 主窗口重铺）必须**藏进主窗口的淡出过渡里**，否则用户
-        # 会看到界面亮着卡住一两秒。做法：
-        #   * 告诉主窗口「先淡出，再执行这个回调」；
-        #   * 回调里做完所有换肤动作，主窗口随后自己淡入。
-        # 没换主题（改不透明度等）时不做动画，直接应用。
-        if theme_changed:
-            self._apply_theme_with_fade(effective_theme)
-            return
+        effective_theme = resolve_theme_name(
+            self.config.get("theme_mode")
+            or self.config.get("theme", "light"))
+        self._apply_theme_with_fade(effective_theme)
 
+    def _apply_visual_settings(self, changed):
+        """**纯视觉路径**：不重建色板，只让各窗口按新参数重绘。
+
+        ## 为什么不能和换肤走同一条路
+
+        这里的典型改动是「拖动不透明度滑块」「调材质强度」——每秒可能
+        触发十几到几十次。而换肤路径里 `app.setStyleSheet()` 实测
+        0.5~2.5 秒。两者混在一起的后果是：拖一下滑块，界面卡半秒。
+
+        `_LIGHT_CHANGE_KEYS` 里列的就是「只影响绘制、不影响布局/控件结构」
+        的键，它们只需要 `refresh_visuals()`（重绘一帧）。
+        """
+        ctrl = getattr(self, "theme_ctrl", None)
         if ctrl is not None:
             theme_now = ctrl.current()
             self._apply_theme_object(theme_now)
             set_app_theme(theme_now)
         else:
+            effective_theme = resolve_theme_name(
+                self.config.get("theme_mode")
+                or self.config.get("theme", "light"))
             self._apply_app_theme(effective_theme)
             set_app_theme(getattr(self, "theme_obj", None) or effective_theme)
-        # system 跟随定时器的启停也由所有主题键共同决定
-        if theme_changed:
-            # 已打开的日志窗口同步换肤（否则它会停留在启动时的主题）
-            self._theme_log_viewer(
-            theme_name=effective_theme,
-            theme=getattr(self, "theme_obj", None))
-            self._update_system_theme_watcher()
 
         # ---------- 按"变化的内容"决定刷新广度 ----------
         # 全量刷新实测 ≈320ms（unified.apply_config 160 + settings 刷新 152），
@@ -1551,6 +1595,10 @@ class AppRuntime:
             self.unified.refresh_visuals()
         else:
             self.unified.apply_config(self.config)
+
+        effective_theme = resolve_theme_name(
+            self.config.get("theme_mode")
+            or self.config.get("theme", "light"))
         self.plugins.set_theme_name(effective_theme)
         self.state.max_recent = int(self.config.get("max_recent", 30))
         self.plugins.emit("config_changed", self.config)

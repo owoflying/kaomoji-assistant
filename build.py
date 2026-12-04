@@ -44,12 +44,36 @@ DATA_MODEL = os.path.join(HERE, "data", "emotion_model.json")
 #: 构建失败，而不是打出一个"少了点东西"的包发出去。
 #:
 #: ⚠ 新增只读数据（预设、权重、内置文案…）时**必须**加到这里。
-#: 用户数据（user_*.json / config.json）不能加，那些在 APPDATA 里。
+#: 用户数据（user_*.json / config.json / rank_net.json）不能加，那些在 APPDATA 里。
+#:
+#: ## rank_net.json 为什么**不在**清单里
+#:
+#: 它曾经在这里，注释还写着"推荐网络初始权重"。但那个文件是
+#: `UserState.save_rank_net()` 写出来的**用户学习结果**——里面的
+#: `samples` 是这台机器上真实选过多少次候选条。把它当只读资源
+#: 打进发布包，等于把开发者的个人使用记录分发给每个用户，
+#: 而且会让新用户一开局就背着别人的排序偏好。
+#:
+#: `.gitignore` 里本来就写着 `data/rank_net.json`（不该入库），
+#: 两个地方互相矛盾。现在统一：**它是用户数据，不随包**。
+#: `RankNet()` 的随机初始化本来就是正确的冷启动状态。
 READONLY_DATA = [
     ("data/kaomoji.json", "颜文字库"),
     ("data/emotion_model.json", "情绪识别权重"),
     ("data/themes.json", "主题预设色板"),
-    ("data/rank_net.json", "推荐网络初始权重"),
+]
+
+#: 明确**不应该**出现在发布包里的数据（构建时检查，出现就报错）。
+#:
+#: 这些都是 `UserState` / 插件写的用户数据。源码态运行时它们落在
+#: `data/` 下，一旦被打进 `_internal/data/`，用户改完重启就会被
+#: 只读副本覆盖，或者更糟——看到别人的数据。
+FORBIDDEN_DATA = [
+    ("data/rank_net.json", "推荐网络学习结果（用户个人数据）"),
+    ("data/user_state.json", "最近使用/收藏（用户个人数据）"),
+    ("data/user_kaomoji.json", "用户自定义颜文字"),
+    ("data/user_triggers.json", "用户快捷短语"),
+    ("data/user_theme.json", "用户自定义主题"),
 ]
 
 FONT = os.path.join(HERE, "ui", "fonts", "FluentSystemIcons-Regular.ttf")
@@ -76,6 +100,38 @@ def readonly_data_args():
               "（例如没有主题预设色板）。\n"
               "请先补齐，或确认 READONLY_DATA 清单是否写错。")
     return out
+
+
+def assert_no_user_data():
+    """确认没有任何**用户数据**混进了待打包的 data 目录。
+
+    ## 为什么构建期就要拦
+
+    `data/` 是源码态和打包态共用的目录名：源码态下它同时存放
+    「只读素材」和「用户数据」，而 `--add-data` 是按文件逐个加的，
+    所以**只有被 READONLY_DATA 登记的文件才会进包**——这本身是安全的。
+
+    但风险在别处：一旦有人图省事写了 `--add-data data;data`（整目录），
+    或者把某个用户文件加进 READONLY_DATA，就会把开发者自己的
+    最近使用记录、自定义颜文字、推荐网络学习结果一起发出去。
+
+    这个检查就是拦那一下。它不是"验证功能"，是**防止发布事故**。
+
+    :raises SystemExit: 发现禁用的数据文件被登记进 READONLY_DATA
+    """
+    registered = {rel.replace("/", os.sep) for rel, _ in READONLY_DATA}
+    leaked = []
+    for rel, desc in FORBIDDEN_DATA:
+        norm = rel.replace("/", os.sep)
+        if norm in registered:
+            leaked.append("%s（%s）" % (rel, desc))
+    if leaked:
+        raise SystemExit(
+            "以下文件是**用户数据**，不能随包分发：\n  "
+            + "\n  ".join(leaked)
+            + "\n\n它们包含使用者本人的记录（最近使用/收藏/学习结果），"
+              "打进发布包等于把这些内容发给每一个用户。\n"
+              "请从 READONLY_DATA 里移除。")
 
 
 ARGS = [
@@ -205,6 +261,8 @@ def _make_release_zip(version):
 
 def _build_with(version, notes):
     """执行实际构建：生成 ico、烘焙版本信息、调用 PyInstaller、打发布包。"""
+    # 先拦发布事故：用户数据绝不能进包
+    assert_no_user_data()
     # 构建前先生成与托盘同款的 ico 图标
     save_ico(ICO)
     # 烘焙版本信息，供关于页与更新弹窗使用

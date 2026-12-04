@@ -186,6 +186,74 @@ def user_model_path():
         return "emotion_model_user.json"
 
 
+class _Hit:
+    """规则结论。
+
+    ## 为什么不能直接用元组或 None
+
+    规则表需要区分**三种**状态：
+
+        返回 None        → 这条规则不管，交给下一条
+        返回 _Hit(None)  → "我管，结论是**不弹**"，终止判定
+        返回 _Hit(emo)   → "我管，结论是 emo"，终止判定
+
+    旧实现把三元组直接当返回值，于是 `("不弹", "", 0)` 和
+    "交给下一条" 在类型上无法区分——`_rule_action_negation` 想让
+    关键词为空时**明确不弹**，却只能返回 `kw_hit`（恰好是 None），
+    结果被当成"继续走"，一路掉进否定分支交给网络，
+    判出 `思考 0.87`。
+
+    这个 bug 只有"动作否定 + 关键词无词"的组合才会触发
+    （「这个我不熟悉」），而当时那条规则在直线 if-else 里是
+    `return kw_hit` 直接返回函数——**重构成规则表时才暴露出来**。
+    用显式类型把"无结论"和"结论是不弹"分开，这类错误就不会再出现。
+    """
+
+    __slots__ = ("emotion", "keyword", "pos")
+
+    def __init__(self, emotion, keyword="", pos=0):
+        self.emotion = emotion
+        self.keyword = keyword
+        self.pos = pos
+
+    def as_tuple(self):
+        """转成与 `emotion.detect_last` 同形的三元组。"""
+        return (self.emotion, self.keyword, self.pos)
+
+    def __repr__(self):
+        return "_Hit(%r, %r, %r)" % (self.emotion, self.keyword, self.pos)
+
+
+#: 规则表里表示"明确不弹"的单例
+_NO_HIT = _Hit(None)
+
+
+def _hit(emotion, kw="", pos=0):
+    """把一个情绪结论包成 `_Hit`。"""
+    return _Hit(emotion, kw, pos)
+
+
+class _DetectContext:
+    """一次判定所需的全部输入，供规则表共享。
+
+    做成对象而不是一堆局部变量，是为了让规则能被**单独取出来测**：
+
+        ctx = clf._context("今天一点都不开心")
+        assert _rule_negation(ctx) == ("伤心", "", 0)
+
+    否则规则只能内联在 `detect()` 体内，想验证某一条就得构造整句。
+    """
+
+    __slots__ = ("clf", "text", "kw_hit", "net_emo", "net_conf")
+
+    def __init__(self, clf, text, kw_hit, net_emo, net_conf):
+        self.clf = clf
+        self.text = text
+        self.kw_hit = kw_hit
+        self.net_emo = net_emo
+        self.net_conf = net_conf
+
+
 class EmotionClassifier:
     """两层判定 + 在线学习。线程安全（采样线程与主线程都会用到）。"""
 
@@ -205,6 +273,11 @@ class EmotionClassifier:
         #: 这不是"把权重调低"，而是彻底不碰网络——想用纯规则的用户可以放心，
         #: 也不会有任何模型文件被读写。
         self.ai_enabled = True
+        #: 是否启用「按情绪推荐」总开关（配置项 emotion_suggest）。
+        #:
+        #: ⚠ 旧实现把它存成 `_suggest_enabled` 且**从未读取**，
+        #: 等于设置页那个总开关在分类器层空转。现在它在 `detect()` 里生效。
+        self.suggest_enabled = True
         if load_model:
             self.load()
 
@@ -213,6 +286,19 @@ class EmotionClassifier:
         """应用用户配置：灵敏度 / 是否学习 / 是否启用情绪推荐 / 是否用 AI。
 
         由 AppRuntime.apply_settings 调用，保证设置页改动实时生效。
+
+        ## ⚠ `suggest_enabled` 现在是真的有用了
+
+        旧实现里它只是被赋值给 `self._suggest_enabled`——全模块 989 行里
+        **这个属性只出现过一次（就是赋值那行）**，从没被读过。
+        换句话说：设置页的「按情绪推荐颜文字」总开关，在分类器这一层
+        是空转的，真正生效的是 `AppRuntime._emotion_suggest_enabled()`
+        在信号出口拦的那一下。
+
+        两处各判一半的风险是：以后有人只改一边，就会出现
+        「关了开关还在推荐」或者「开着开关不推荐」。现在分类器自己也认这个开关：
+        关闭时 `detect()` 直接返回 None（不推理、不弹），
+        与宿主的拦截形成双保险，且语义一致。
         """
         if ai_enabled is not None:
             new_ai = bool(ai_enabled)
@@ -231,7 +317,7 @@ class EmotionClassifier:
         if learning_enabled is not None:
             self.learning_enabled = bool(learning_enabled)
         if suggest_enabled is not None:
-            self._suggest_enabled = bool(suggest_enabled)
+            self.suggest_enabled = bool(suggest_enabled)
 
     # ---------- 加载 / 保存 ----------
     def load(self):
@@ -270,25 +356,43 @@ class EmotionClassifier:
     def detect(self, text):
         """返回 (emotion, keyword, pos) 或 None。语义与 `emotion.detect_last` 一致。
 
-        ## 两层的分工（实测得出，不是拍脑袋）
+        ## 这是一个**规则表**，不是一串 if
 
-        | 层 | 强项 | 弱项 |
-        |----|------|------|
-        | 关键词 | 准（误报 0%） | 覆盖窄（漏判 25%） |
-        | 网络   | 广（漏判 1.8%） | 早期无区分度（误报 95%） |
+        重构前这里是 190 行直线 if-else，规则散落在函数体内，
+        每条都只能靠跑整句来验证。现在拆成 `_RULES` 里的独立条目：
+        每条规则有名字、有判定函数、有理由，可以单独测、单独看。
 
-        加 `__NONE__` 类后网络终于会说"这句不用弹"，误报降到 0%。
-        但网络仍偏保守——「好萌」「好帅」「太赞了」会被判成 NONE，
-        而关键词层对这些也没有词。两层都沉默，用户就永远看不到推荐。
+        | 顺序 | 规则 | 谁说了算 |
+        |------|------|----------|
+        | 1 | 转折句尾段有情绪词 | 关键词（尾段） |
+        | 2 | 转折句 + 网络非常确定 | 网络 |
+        | 3 | 在否认情绪（我没生气） | 不弹 |
+        | 4 | 事务性套话（方便吗/收到） | 不弹 |
+        | 5 | 关键词本身含否定字（累得不行） | 关键词 |
+        | 6 | 否定紧贴情绪词（不讨厌） | 不弹 |
+        | 7 | 否定修饰动作（跑不起来） | 关键词 |
+        | 8 | 否定句（核心） | 网络 |
+        | 9 | 假否定固定搭配（不好意思） | 不弹 |
+        | 10 | 隐式情绪（戳我） | 关键词（隐式表） |
+        | 11 | 关键词命中 | 关键词 |
+        | 12 | 网络命中 | 网络 |
+        | 13 | 模糊地带（程度副词 + 短句） | 兜底猜测 |
 
-        ## 调度规则
+        ## 顺序是有理由的，改之前看注释
 
-            1. **关键词有词** → 以关键词为准（它零误报，最可信）
-            2. **含否定词** → 以网络为准（关键词在这里必然判错）
-            3. 网络给出情绪且置信够 → 用网络
-            4. 网络判 NONE、关键词无词 → **模糊地带**，交给 `_ambiguous()`
+        转折必须先于否定（「不过」里含"不"），否认必须先于否定分支
+        （否则"我没生气"会走进网络被judge成开心）——这些顺序问题
+        在 `PITFALLS.md` 和 `docs/emotion_lab_log.md` 里都记着实测数据。
         """
         if not text:
+            self.last_source = ""
+            return None
+
+        # ---------- 总开关 ----------
+        # 「按情绪推荐颜文字」关掉后完全不判定：不推理、不返回情绪。
+        # 宿主 `AppRuntime._emotion_suggest_enabled()` 在信号出口也拦一次，
+        # 两处语义一致——关掉就是关掉，不会出现"某一层还活着"。
+        if not self.suggest_enabled:
             self.last_source = ""
             return None
 
@@ -305,6 +409,28 @@ class EmotionClassifier:
             self.last_conf = 0.0
             return hit
 
+        ctx = self._context(text)
+        for rule in _RULES:
+            result = rule(ctx)
+            if result is not None:
+                if result.emotion is None:
+                    # 「明确不弹」。必须归一成 None——
+                    # 调用方（emotion_monitor / 各评测脚本 / 测试）都按
+                    # `hit is None` 判断"这次不弹"，返回 (None, "", 0)
+                    # 会被当成"弹了一个叫 None 的情绪"。
+                    return None
+                return result.as_tuple()
+        return None
+
+    def _context(self, text):
+        """把一次判定需要的全部输入算一次，供各规则共享。
+
+        ## 为什么集中算
+
+        旧版在函数开头算 `kw_hit` / `net_emo` / `net_conf`，然后十几条
+        规则各自引用局部变量。改成规则表后，这些值必须显式传进去——
+        否则规则就只能定义在函数体内、没法单独取出来测。
+        """
         with self._lock:
             net = self.net
 
@@ -320,139 +446,10 @@ class EmotionClassifier:
             except Exception:
                 net_emo, net_conf = None, 0.0
 
-        # ---------- 规则 1.6：转折句（**必须先于否定判断**） ----------
-        # 转折句的正确情绪在**转折词之后**。关键词层只会看整句里最靠右的
-        # 情绪词，遇到"本来挺高兴的，结果被气到了"会判成开心（错）。
-        #
-        # ⚠ 顺序很关键：转折词「不过」里含"不"，若先走否定分支就会误判。
-        # 实测「过程很痛苦，不过成就感很强」因此被判成伤心。
-        #
-        # 处理分两步：
-        #   1. 先看**尾段**里有没有情绪词（含隐式情绪词，见 IMPLICIT_KEYWORDS）
-        #      —— 有就直接用，这是最可靠的信号；
-        #   2. 尾段没有情绪线索时，才看网络（要求非常确定，实测它这类并不稳）。
-        if self._has_turn(text):
-            tail_emo = self._turn_tail_emotion(text)
-            if tail_emo is not None:
-                self.last_source = "turn-tail"
-                self.last_conf = 1.0
-                return self._as_hit(text, tail_emo, None)
-            if net_emo is not None and net_conf >= 0.90 \
-                    and (kw_hit is None or kw_hit[0] != net_emo):
-                self.last_source = "net(turn)"
-                self.last_conf = net_conf
-                return self._as_hit(text, net_emo, None)
-
-        # ---------- 规则 2.5：否认情绪 → 不弹 ----------
-        # 「我没生气」「我不难过」：句子里有否定词，也有情绪词，但整体是
-        # **在否认那个情绪**，不是在表达别的情绪。用户说这句时不想配表情。
-        #
-        # 必须放在否定分支之前：否则会走进"听网络的"，而网络对这类句子
-        # 容易判成"开心"（因为"没生气"≈平静），实测就是一个误报。
-        if self._is_denying_emotion(text):
-            self.last_source = ""
-            self.last_conf = net_conf
-            return None
-
-        # ---------- 规则 1.3：日常沟通套话 → 不弹 ----------
-        # 「你那边方便吗」「这个我不太确定」——网络会给出中等置信的判断
-        # （实测 伤心 0.49 / 思考 0.87），但这些都是纯粹的事务性沟通，
-        # 没有任何情绪。这类句子在聊天里出现频率极高，值得单独拦截。
-        #
-        # 判据：短句 + 含事务性标记词（方便/确定/收到/看一下…）。
-        if self._is_routine_message(text):
-            self.last_source = ""
-            self.last_conf = net_conf
-            return None
-
-        # ---------- 规则 1.4：关键词命中的词本身含否定字 ----------
-        # 「不可能吧」(惊讶)、「累得不行」(疲惫)、「笑不活了」(开心)——
-        # 这些词条本身带否定字，但**整体是一个情绪词**。
-        # 若不在这里拦下，会掉进下面的否定分支被网络接管而漏判。
-        if kw_hit is not None and any(w in str(kw_hit[1] or "")
-                                      for w in NEGATION_WORD_CHARS):
-            self.last_source = "keyword"
-            self.last_conf = net_conf
-            return kw_hit
-
-        # ---------- 规则 1.45：否定**紧贴**情绪词 → 不弹 ----------
-        # 「不讨厌这个设计」：否定词紧贴在情绪词前面，是在说"我不讨厌"，
-        # 而不是在表达别的情绪。关键词只看到"讨厌"会判生气。
-        #
-        # ⚠ 这条规则**只处理 1 个字**的紧贴（"不讨厌"），不能放宽到 2~3 个字：
-        # 实测放宽后「我没有不高兴」「一点也不觉得累」这类句子被误伤，
-        # negation 类准确率从 83% 掉到 50%。
-        if kw_hit is not None and self._directly_negates(text, kw_hit[1]):
-            self.last_source = ""
-            self.last_conf = net_conf
-            return None
-
-        # ---------- 规则 2：含否定词 → 听网络的 ----------
-        # 「今天一点都不开心」：关键词只看得到"开心"，必然判反。
-        #
-        # ⚠ 但**不是所有含"不"的句子都该走这里**：
-        #   「为什么我的代码跑不起来」——"不"修饰的是动作（跑不起来），
-        #   不是否定情绪。这类句子要么是"思考"（在问原因），要么是
-        #   普通陈述（不该弹），都不能交给网络乱判。
-        if self._has_negation(text):
-            if self._negates_action(text):
-                # 动作被否定：用户可能只是在问原因（思考），
-                # 也可能是纯陈述。沿用关键词结论，没有就不弹。
-                self.last_source = "keyword(action)" if kw_hit else ""
-                self.last_conf = net_conf
-                return kw_hit
-            if net_emo is not None and net_conf >= max(0.5, self.threshold):
-                self.last_source = "net(negation)"
-                self.last_conf = net_conf
-                return self._as_hit(text, net_emo, None)
-            # 网络判 NONE 或没把握：否定句判反比不判更糟，宁可不弹
-            self.last_source = ""
-            self.last_conf = net_conf
-            return None
-
-        # ---------- 规则 1.5：假否定固定搭配 → 不弹 ----------
-        # 「不好意思，我迟到了」「不得不承认这个设计很棒」：这些句子含"不"，
-        # 但"不"不是否定（是不好意思/不得不 这类固定搭配）。
-        # 网络对它们会给出中等置信的错误判断（实测 惊讶0.57 / 疲惫0.81），
-        # 关键词也没有词——必须在这里拦下，否则就是误报。
-        if self._has_false_negation(text):
-            self.last_source = ""
-            self.last_conf = net_conf
-            return None
-
-        # ---------- 规则 1.7：隐式情绪表达 ----------
-        # 「这个设计真戳我」「事情办成了」——字面没有情绪字，但意思很明确。
-        # 这类表达网络经常判错（实测"戳我"被判思考 0.57）。
-        #
-        # ⚠ 只在关键词层**完全没命中**时才用，且要求词足够具体
-        # （见 IMPLICIT_KEYWORDS 的收词原则），避免把普通陈述当情绪。
-        if kw_hit is None:
-            implicit = self._implicit_emotion(text)
-            if implicit is not None:
-                self.last_source = "implicit"
-                self.last_conf = 1.0
-                return self._as_hit(text, implicit, None)
-
-        # ---------- 规则 1：关键词有词 → 以它为准 ----------
-        # 关键词是"精确但覆盖窄"的一层：它只在看到明确情绪词时出手，
-        # 实测误报为 0，所以只要它开口就信它。
-        if kw_hit is not None:
-            if net_emo is not None and net_emo == kw_hit[0]:
-                self.last_source = "net+keyword"      # 两层一致，最可信
-                self.last_conf = net_conf
-            else:
-                self.last_source = "keyword"          # 冲突时信关键词
-                self.last_conf = net_conf
-            return kw_hit
-
-        # ---------- 规则 3：网络给出情绪 ----------
-        if net_emo is not None and net_conf >= self.threshold:
-            self.last_source = "net"
-            self.last_conf = net_conf
-            return self._as_hit(text, net_emo, None)
-
-        # ---------- 规则 4：模糊地带 ----------
-        return self._ambiguous(text, net_conf)
+        return _DetectContext(
+            clf=self, text=text, kw_hit=kw_hit,
+            net_emo=net_emo, net_conf=net_conf,
+        )
 
     #: 模糊地带里，"看起来像在夸"的字，用来判断要不要冒险推荐
     _PRAISE_HINTS = ("好", "太", "真", "超", "特别", "非常", "巨", "贼")
@@ -480,16 +477,45 @@ class EmotionClassifier:
 
         风险控制：
           * 只对**很短**的句子生效（≤8 字），长句子更可能是陈述；
-          * 网络置信度不能太低（说明它也不是"很确定没情绪"）；
+          * **只有"温和的 NONE"才算模糊地带**（见下）；
           * 命中后标记 `last_source="heuristic"` 便于观察与统计。
+
+        ## ⚠ 这里原来有一条恒真的短路，导致整段是死代码
+
+        旧代码第二道闸是：
+
+            if net_conf >= 0.75:
+                return None          # "网络非常确定没情绪时不冒险"
+
+        但本方法排在 `detect()` 最后，只会在"网络给出 None"时被调用。
+        而网络给 None 只有两种情况：
+
+            判 __NONE__   → 返回 (None, conf)，这个 conf 就是 **NONE 类的概率**
+            类别置信度低  → conf < 0.45
+
+        也就是说 `net_conf` 要么是 NONE 的强概率（常是 1.00），
+        要么 < 0.45，**永远落不进 [0, 0.75) 这个"温和区间"**。
+        于是 `>= 0.75` 恒成立，整个方法 100% 直接返回。
+
+        实测：文档里写了两大段「救回好萌/好帅/太赞了」，
+        真实运行时一次都没发生过（`好萌` → None，不弹）。
+
+        ## 修正后的判据
+
+        不再拿孤立置信度比常量，而是看 **NONE 与最强真实情绪谁占上风**：
+
+            p_best（除 NONE 外最高概率）  vs  p_none
+
+        * `p_best < 0.05` → 网络确实认为"哪个情绪都不像"，不冒险；
+        * `p_none > p_best * 10` → 网络很确定"没情绪"，不冒险；
+        * 否则 → 处于拿不准的中间态，结构又像夸奖，才猜一次。
+
+        这样「好帅」「太赞了」这类 NONE 拿满、其余全 0 的句子仍然不弹
+        （它们本该由关键词层负责），而网络给出"有点喜欢但更倾向无情绪"
+        这种真实模糊句才有机会被救回来。
         """
         s = str(text or "").strip()
         if not s or len(s) > 8:
-            self.last_source = ""
-            self.last_conf = net_conf
-            return None
-        # 网络非常确定"没情绪"时不冒险
-        if net_conf >= 0.75:
             self.last_source = ""
             self.last_conf = net_conf
             return None
@@ -507,12 +533,17 @@ class EmotionClassifier:
                 continue
             rest = s[idx + len(hint):].strip("了呀啊呢吧的了！!~～ 的")
             if len(rest) >= 1:
-                # 先问问网络"如果无视 NONE 最像哪个情绪"
-                guess = self._top_non_none(s)
-                if guess is not None:
-                    self.last_source = "heuristic"
-                    self.last_conf = net_conf
-                    return (guess, "", 0)
+                # 先问网络"无视 NONE 的话最像哪个情绪"，并拿到竞争关系
+                guess, best_p, none_p = self._top_non_none(s)
+                if guess is None:
+                    continue
+                if best_p < 0.05:
+                    continue                  # 什么都不像，别硬猜
+                if none_p > best_p * 10.0:
+                    continue                  # 网络很确定没情绪
+                self.last_source = "heuristic"
+                self.last_conf = best_p
+                return (guess, "", 0)
         self.last_source = ""
         self.last_conf = net_conf
         return None
@@ -530,11 +561,12 @@ class EmotionClassifier:
             for k in range(len(_en.CLASSES)):
                 if probs[k] > best_p:
                     best_k, best_p = k, probs[k]
-            if best_k < 0 or best_p < 0.15:
-                return None
-            return _en.CLASSES[best_k]
+            none_p = float(probs[_en.NONE_INDEX])
+            if best_k < 0:
+                return None, 0.0, none_p
+            return _en.CLASSES[best_k], best_p, none_p
         except Exception:
-            return None
+            return None, 0.0, 0.0
 
     @staticmethod
     def _as_hit(text, emotion, kw_hit):
@@ -897,6 +929,234 @@ class EmotionClassifier:
             self._dirty_total = 0
         return self.load()
 
+
+# ---------------------------------------------------------------- 规则表
+#
+# 每条规则是一个 `(ctx) -> _Hit | None` 的可调用对象。
+# 返回 None = 这条不管，交给下一条；返回 _Hit = 就是它了
+# （`_Hit(None)` 表示"明确决定不弹"，同样是终止）。
+#
+# ⚠ 顺序即优先级，改顺序前先看 `detect()` 的表格和实测结论。
+
+def _rule_turn_tail(ctx):
+    """转折句：尾段里有情绪词就用它。
+
+    转折词之后才是真情绪：「本来挺高兴的，结果被气到了」。
+    关键词层只看"整句最靠右的情绪词"，对这类句子结构性无能。
+    """
+    clf, text = ctx.clf, ctx.text
+    if not clf._has_turn(text):
+        return None
+    tail_emo = clf._turn_tail_emotion(text)
+    if tail_emo is None:
+        return None
+    clf.last_source = "turn-tail"
+    clf.last_conf = 1.0
+    return _hit(tail_emo)
+
+
+def _rule_turn_net(ctx):
+    """转折句但尾段没词：只有网络**非常确定**才信它。
+
+    实测网络在转折类上并不稳（曾把 turn 类从 50% 拖到 33%），
+    所以门槛定到 0.90，而且相同结论时以关键词为准。
+    """
+    clf, text = ctx.clf, ctx.text
+    if not clf._has_turn(text):
+        return None
+    if ctx.net_emo is None or ctx.net_conf < 0.90:
+        return None
+    if ctx.kw_hit is not None and ctx.kw_hit[0] == ctx.net_emo:
+        return None
+    clf.last_source = "net(turn)"
+    clf.last_conf = ctx.net_conf
+    return _hit(ctx.net_emo)
+
+
+def _rule_deny(ctx):
+    """在否认情绪（「我没生气」）→ 不弹。
+
+    必须放在否定分支**之前**：否则会走进"听网络的"，而网络对这类句子
+    容易判成"开心"（"没生气"≈平静），实测就是一个误报。
+    """
+    clf = ctx.clf
+    if not clf._is_denying_emotion(ctx.text):
+        return None
+    clf.last_source = ""
+    clf.last_conf = ctx.net_conf
+    return _NO_HIT
+
+
+def _rule_routine(ctx):
+    """事务性套话（「你那边方便吗」「收到，我看一下」）→ 不弹。
+
+    网络会给出中等置信的误判（实测 伤心 0.49 / 思考 0.87），
+    但这些都是办事，没有情绪。
+    """
+    clf = ctx.clf
+    if not clf._is_routine_message(ctx.text):
+        return None
+    clf.last_source = ""
+    clf.last_conf = ctx.net_conf
+    return _NO_HIT
+
+
+def _rule_kw_has_negation_char(ctx):
+    """关键词命中的词**本身含否定字**（累得不行 / 笑不活了）→ 信关键词。
+
+    这些是完整的情绪短语，不是否定结构。不在这里拦下，会掉进否定分支
+    被网络接管而漏判。
+    """
+    clf = ctx.clf
+    if ctx.kw_hit is None:
+        return None
+    kw = str(ctx.kw_hit[1] or "")
+    if not any(w in kw for w in NEGATION_WORD_CHARS):
+        return None
+    clf.last_source = "keyword"
+    clf.last_conf = ctx.net_conf
+    return _hit(*ctx.kw_hit)
+
+
+def _rule_direct_negation(ctx):
+    """否定词**紧贴**情绪词（「不讨厌这个设计」）→ 不弹。
+
+    ⚠ 只处理 1 个字的紧贴。放宽到 2~3 字实测会把
+    「我没有不高兴」「一点也不觉得累」误伤，negation 类掉 33 个点。
+    """
+    clf = ctx.clf
+    if ctx.kw_hit is None:
+        return None
+    if not clf._directly_negates(ctx.text, ctx.kw_hit[1]):
+        return None
+    clf.last_source = ""
+    clf.last_conf = ctx.net_conf
+    return _NO_HIT
+
+
+def _rule_action_negation(ctx):
+    """否定修饰的是**动作**（「跑不起来」「用不了」）→ 沿用关键词结论。
+
+    这类句子里"不"否定的是动作不是情绪，交给网络会乱判
+    （实测「这个我不熟悉」被判成 思考 0.87）。
+
+    ⚠ 关键词层可能**没有词**（`kw_hit is None`），那时结论是
+    **明确不弹**，而不是"交给下一条"。这个区别是重构时踩出来的：
+    早先这里 `return kw_hit`，在规则表里等同于返回 None（= 继续走），
+    于是一路掉进否定分支把决定权交给网络。见 `_Hit` 的说明。
+    """
+    clf = ctx.clf
+    if not clf._has_negation(ctx.text):
+        return None
+    if not clf._negates_action(ctx.text):
+        return None
+    if ctx.kw_hit is None:
+        clf.last_source = ""
+        clf.last_conf = ctx.net_conf
+        return _NO_HIT
+    clf.last_source = "keyword(action)"
+    clf.last_conf = ctx.net_conf
+    return _hit(*ctx.kw_hit)
+
+
+def _rule_negation(ctx):
+    """否定句 → 听网络的（关键词在这里必然判反）。
+
+    「今天一点都不开心」：关键词只看到"开心"。
+    网络也没把握时**宁可不弹**——判反比不判更糟。
+    """
+    clf = ctx.clf
+    if not clf._has_negation(ctx.text):
+        return None
+    if ctx.net_emo is not None and ctx.net_conf >= max(0.5, clf.threshold):
+        clf.last_source = "net(negation)"
+        clf.last_conf = ctx.net_conf
+        return _hit(ctx.net_emo)
+    clf.last_source = ""
+    clf.last_conf = ctx.net_conf
+    return _NO_HIT
+
+
+def _rule_false_negation(ctx):
+    """假否定固定搭配（不好意思 / 不得不 / 差不多）→ 不弹。
+
+    这些词里的"不"不表否定。网络会给中等置信的误判
+    （实测 惊讶 0.57 / 疲惫 0.81）。
+    """
+    clf = ctx.clf
+    if not clf._has_false_negation(ctx.text):
+        return None
+    clf.last_source = ""
+    clf.last_conf = ctx.net_conf
+    return _NO_HIT
+
+
+def _rule_implicit(ctx):
+    """隐式情绪表达（「真戳我」「事情办成了」）→ 信隐式词表。
+
+    只在关键词层**完全没命中**时才用，避免把普通陈述当情绪。
+    """
+    clf = ctx.clf
+    if ctx.kw_hit is not None:
+        return None
+    implicit = clf._implicit_emotion(ctx.text)
+    if implicit is None:
+        return None
+    clf.last_source = "implicit"
+    clf.last_conf = 1.0
+    return _hit(implicit)
+
+
+def _rule_keyword(ctx):
+    """关键词命中 → 以它为准（它零误报，最可信）。"""
+    clf = ctx.clf
+    if ctx.kw_hit is None:
+        return None
+    if ctx.net_emo is not None and ctx.net_emo == ctx.kw_hit[0]:
+        clf.last_source = "net+keyword"      # 两层一致，最可信
+    else:
+        clf.last_source = "keyword"          # 冲突时信关键词
+    clf.last_conf = ctx.net_conf
+    return _hit(*ctx.kw_hit)
+
+
+def _rule_net(ctx):
+    """网络给出情绪且置信够 → 用网络。"""
+    clf = ctx.clf
+    if ctx.net_emo is None or ctx.net_conf < clf.threshold:
+        return None
+    clf.last_source = "net"
+    clf.last_conf = ctx.net_conf
+    return _hit(ctx.net_emo)
+
+
+def _rule_ambiguous(ctx):
+    """最后一档：模糊地带（程度副词 + 短句）的兜底猜测。"""
+    result = ctx.clf._ambiguous(ctx.text, ctx.net_conf)
+    if result is None:
+        return None
+    return _hit(*result)
+
+
+#: 规则表：**顺序即优先级**。返回 None 的规则把决定权交给下一条。
+_RULES = (
+    _rule_turn_tail,
+    _rule_turn_net,
+    _rule_deny,
+    _rule_routine,
+    _rule_kw_has_negation_char,
+    _rule_direct_negation,
+    _rule_action_negation,
+    _rule_negation,
+    _rule_false_negation,
+    _rule_implicit,
+    _rule_keyword,
+    _rule_net,
+    _rule_ambiguous,
+)
+
+#: 规则名表（供诊断/测试按名字定位某一条）
+RULE_NAMES = tuple(r.__name__ for r in _RULES)
 
 #: 进程级单例（采样线程与 UI 共用同一份权重，学习才能累积）
 _shared = None

@@ -415,25 +415,75 @@ class BackupSelectDialog(QDialog):
                 pass
 
 
+class Selection:
+    """用户在对话框里选了什么。
+
+    ## 为什么要有这个类型，而不是返回裸元组/None
+
+    早先 `ask_categories()` 返回两种形状：
+
+        取消    → None
+        确认    → 分类列表，或 (分类列表, 插件列表)
+
+    调用方于是必须写成 `cats, plugins = ask_categories(...)` 再判 None，
+    但只要**先解包后判空**就会炸：
+
+        cats, plugins = ask_categories(...)   # 用户一取消 → TypeError:
+        if cats is None:                      # cannot unpack non-iterable
+            return                            # NoneType object
+
+    这个坑实际发生过两次（导出、导入各一次），因为"取消"是最常见的操作之一。
+
+    现在统一返回本对象（取消时为 None，但**只有一种形状**），
+    调用方 `sel = ask_categories(...)` → `if sel is None: return`，
+    取字段用 `sel.categories` / `sel.plugins`，解包错误从根上消失。
+    """
+
+    __slots__ = ("categories", "plugins")
+
+    def __init__(self, categories=None, plugins=None):
+        #: 选中的分类（有序列表）
+        self.categories = list(categories or [])
+        #: 选中的插件 id；None 表示"不筛插件"
+        self.plugins = plugins
+
+    def __iter__(self):
+        # 兼容 `cats, plugins = sel` 的旧写法，避免改一处漏一处
+        return iter((self.categories, self.plugins))
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, i):
+        return (self.categories, self.plugins)[i]
+
+    def __repr__(self):
+        return "Selection(categories=%r, plugins=%r)" % (
+            self.categories, self.plugins)
+
+
 def ask_categories(info, mode="export", preselected=None, context="",
                    theme=None, parent=None, with_plugins=False):
     """弹出选择框。
 
     :param with_plugins: 为真时额外询问**选哪些插件**。
-    :return:
-        with_plugins=False → 选中的分类列表（取消返回 None）
-        with_plugins=True  → `(分类列表, 插件id列表或None)`（取消返回 None）
+    :return: `Selection`；用户取消时返回 **None**（唯一的空值形状）。
 
-    ## 为什么返回 None 而不是空列表
+    ## 为什么取消返回 None 而不是空 Selection
 
     「取消」和「一项都没选」是两件事：前者是用户放弃操作（什么都不做），
     后者是按钮本来就禁用、到不了这里。用 None 区分，调用方就不用猜。
+
+    ## 为什么不再返回裸元组
+
+    见 `Selection` 的说明——"有时元组、有时 None" 让调用方必然写出
+    `a, b = f()` 这种会在取消时炸的解包。现在只有一种返回形状。
     """
     dlg = BackupSelectDialog(
         info, mode=mode, preselected=preselected,
         context=context, theme=theme, parent=parent)
     if dlg.exec() != QDialog.Accepted:
         return None
-    if with_plugins:
-        return dlg.selected_categories(), dlg.selected_plugins()
-    return dlg.selected_categories()
+    cats = dlg.selected_categories()
+    plugins = dlg.selected_plugins() if with_plugins else None
+    return Selection(cats, plugins)

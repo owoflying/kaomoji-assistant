@@ -65,10 +65,26 @@ EXPORT_FILES = (
     ("user_triggers.json", "content", "自定义快捷短语"),
 )
 
-#: 需要整目录递归导出的子目录（相对数据目录）
-EXPORT_DIRS = (
-    ("plugins", "plugins", "插件私有设置"),
-)
+#: 需要整目录递归导出的子目录：(包内相对路径, 分类, 说明)
+#:
+#: ⚠ 这里的路径**一律相对数据目录**，所以只能放真正位于 `data_dir` 下的东西。
+#:
+#: 插件相关的两个目录**不能**写在这里，因为它们的位置由 runtime 决定，
+#: 且在两种形态下都可能不在 data_dir 内：
+#:
+#:     插件本体  plugins_dir()
+#:     私有设置  plugin_settings_dir()   ← 源码态在 <项目>/data/ 下
+#:
+#: 历史上这一项写的是 `("plugins", "plugins", "插件私有设置")`，
+#: 路径取 data_dir/plugins（打包态是插件**本体**，源码态不存在），
+#: 标注却写"私有设置"，于是「插件设置」永远显示"无数据"。
+#: 现在两者都走专门的收集函数（见 `collect` 里的两段）。
+EXPORT_DIRS = ()
+
+#: 插件私有设置目录的**包内前缀**。
+#:
+#: 与插件本体的 `plugin_bodies/` 分开，避免两类内容在包里混在一起。
+PLUGIN_SETTINGS_PREFIX = "plugin_settings"
 
 #: 包内路径前缀：插件本体统一放在这个虚拟目录下。
 #:
@@ -325,6 +341,35 @@ def normalize_plugins(plugins):
     return tuple(sorted(out))
 
 
+def _plugin_settings_root(data_dir):
+    """插件**私有设置**所在目录。
+
+    ## ⚠ 和插件本体不是一回事，之前被混成了同一个路径
+
+    `core.runtime` 里有两个不同的目录：
+
+        plugins_dir()         插件本体  <id>/{plugin.json, main.py, ...}
+        plugin_settings_dir() 私有设置  <id>.json
+
+    `EXPORT_DIRS` 里原来写的是 `("plugins", "plugins", "插件私有设置")` ——
+    路径取的是 `data_dir/plugins`，但标注的是"插件私有设置"。两者对不上：
+
+        打包态  data_dir/plugins 是**插件本体**目录 → 混进了代码
+        源码态  data_dir/plugins 根本不存在       → 永远是 0 条
+
+    结果就是用户明明给插件配过东西，「插件设置」这一项永远显示"无数据"。
+
+    现在统一走 runtime.plugin_settings_dir()，两种形态都能定位，
+    并且和插件本体（走 `_plugins_root`）彻底分开。
+    """
+    try:
+        from core import runtime
+
+        return runtime.plugin_settings_dir()
+    except Exception:
+        return os.path.join(data_dir, "plugin_settings")
+
+
 def collect(data_dir, categories=None, plugins=None):
     """扫描数据目录（以及插件目录），返回实际存在的可导出项。
 
@@ -371,6 +416,24 @@ def collect(data_dir, categories=None, plugins=None):
                     continue
                 seen.add(rel)
                 out.append((full, rel, cat, desc))
+
+    # ---- 插件私有设置（位置由 runtime 决定，可能在数据目录之外）----
+    if "plugins" in want:
+        sroot = _plugin_settings_root(data_dir)
+        if os.path.isdir(sroot):
+            for dp, _dns, fs in os.walk(sroot):
+                for f in fs:
+                    full = os.path.join(dp, f)
+                    if not os.path.isfile(full):
+                        continue
+                    if os.path.splitext(f)[1].lower() in _PLUGIN_SKIP_EXT:
+                        continue
+                    inner = os.path.relpath(full, sroot).replace("\\", "/")
+                    arc = "%s/%s" % (PLUGIN_SETTINGS_PREFIX, inner)
+                    if arc in seen:
+                        continue
+                    seen.add(arc)
+                    out.append((full, arc, "plugins", "插件私有设置"))
 
     # ---- 插件本体（在数据目录之外，走独立包内命名空间）----
     if "plugin_bodies" in want:
@@ -756,6 +819,27 @@ def _target_path(rel, data_dir):
     让结果列表里能一眼看出"这些是装进去的插件代码"。
     """
     rel = str(rel or "").replace("\\", "/")
+
+    # ---- 插件私有设置：落回 plugin_settings_dir() ----
+    sp = PLUGIN_SETTINGS_PREFIX + "/"
+    if rel.startswith(sp):
+        inner = rel[len(sp):]
+        parts = inner.split("/")
+        if not inner or any(p in ("", ".", "..") for p in parts):
+            return None
+        if os.path.splitext(parts[-1])[1].lower() in _PLUGIN_SKIP_EXT:
+            return None
+        sroot = _plugin_settings_root(data_dir)
+        dst = os.path.join(sroot, *parts)
+        try:
+            if os.path.commonpath([os.path.abspath(sroot),
+                                   os.path.abspath(dst)]) != \
+                    os.path.abspath(sroot):
+                return None
+        except Exception:
+            return None
+        return dst, rel
+
     prefix = PLUGIN_BODY_PREFIX + "/"
     if not rel.startswith(prefix):
         return os.path.join(data_dir, rel.replace("/", os.sep)), rel
@@ -791,6 +875,8 @@ def _category_of(rel):
     rel = str(rel or "").replace("\\", "/")
     if rel.startswith(PLUGIN_BODY_PREFIX + "/"):
         return "plugin_bodies"
+    if rel.startswith(PLUGIN_SETTINGS_PREFIX + "/"):
+        return "plugins"
     for name, cat, _desc in EXPORT_FILES:
         if rel == name:
             return cat
@@ -807,6 +893,9 @@ def _is_allowed(rel):
         # 插件本体：只要路径结构合法就允许（具体校验在 _target_path 里，
         # 那里还会检查扩展名与目录逃逸）
         return rel.count("/") >= 2
+    if rel.startswith(PLUGIN_SETTINGS_PREFIX + "/"):
+        inner = rel[len(PLUGIN_SETTINGS_PREFIX) + 1:]
+        return bool(inner) and not inner.endswith("/")
     for name, _cat, _desc in EXPORT_FILES:
         if rel == name:
             return True

@@ -110,7 +110,14 @@ def test_ask_categories_returns_none_on_cancel(qapp, info, monkeypatch):
 
 
 def test_ask_categories_returns_selection(qapp, info, monkeypatch):
-    """确认时返回勾选的分类列表。"""
+    """确认时返回 `Selection`，用 `.categories` 取分类列表。
+
+    ## 为什么不再是裸列表/tuple
+
+    "取消返回 None、确认返回 tuple" 这种形状不统一的接口，会让调用方
+    写出 `a, b = ask_categories(...)` 然后一取消就炸（实际发生过两次）。
+    现在只有一种非空形状：`Selection`。
+    """
     import ui.backup_dialog as bd
 
     def _fake_exec(self):
@@ -120,7 +127,9 @@ def test_ask_categories_returns_selection(qapp, info, monkeypatch):
 
     monkeypatch.setattr(bd.BackupSelectDialog, "exec", _fake_exec)
     got = bd.ask_categories(info, mode="export")
-    assert got == ["content"]
+    assert got is not None
+    assert got.categories == ["content"]
+    assert got.plugins is None          # 没开 with_plugins，不筛插件
 
 
 def test_item_change_callback_fires(qapp, info):

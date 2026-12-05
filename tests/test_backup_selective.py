@@ -294,8 +294,18 @@ def test_every_category_has_human_description():
 
 
 def test_category_of_maps_paths():
-    """路径 → 分类的映射（导入时按勾选筛选要用）。"""
+    """路径 → 分类的映射（导入时按勾选筛选要用）。
+
+    ⚠ 插件相关的两个前缀**不能混**：
+
+        plugin_settings/<id>.json   私有设置  → "plugins"
+        plugin_bodies/<id>/...      插件本体  → "plugin_bodies"
+
+    早先插件设置走的是 `plugins/` 目录（被误当成数据目录下的子目录），
+    与插件本体撞名，导致设置类永远收不到东西。
+    """
     assert backup._category_of("config.json") == "settings"
     assert backup._category_of("background.png") == "appearance"
-    assert backup._category_of("plugins/demo/x.json") == "plugins"
+    assert backup._category_of("plugin_settings/demo.json") == "plugins"
+    assert backup._category_of("plugin_bodies/demo/main.py") == "plugin_bodies"
     assert backup._category_of("welcome_shown.txt") is None

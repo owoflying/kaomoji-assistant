@@ -433,14 +433,15 @@ class SettingsPage(QWidget):
                 "本机还没有可导出的数据（用一段时间后再来试试）。")
             return
 
-        cats, plugins = ask_categories(
+        sel = ask_categories(
             info, mode="export",
             context="数据来自：%s" % data_dir,
             theme=getattr(self, "_theme", None),
             parent=self.window(),
             with_plugins=True)
-        if cats is None:
+        if sel is None:
             return                     # 用户取消，什么都不做
+        cats, plugins = sel.categories, sel.plugins
 
         try:
             default = os.path.join(
@@ -527,13 +528,14 @@ class SettingsPage(QWidget):
         if ver:
             ctx += "　导出版本：%s" % ver
 
-        cats, plugins = ask_categories(
+        sel = ask_categories(
             info, mode="import", context=ctx,
             theme=getattr(self, "_theme", None),
             parent=self.window(),
             with_plugins=True)
-        if cats is None:
+        if sel is None:
             return
+        cats, plugins = sel.categories, sel.plugins
 
         # 二次确认：把"即将覆盖哪几类"再列一遍
         will = [backup.category_label(c) for c in cats]

@@ -498,11 +498,12 @@ class WelcomeDialog(QDialog):
         ctx = "备份创建于：%s" % created
         if self._preview:
             ctx += "　（预览模式：不会真的写入）"
-        cats = ask_categories(
+        cats_sel = ask_categories(
             info, mode="import", context=ctx,
             theme=getattr(self, "_theme", None), parent=self)
-        if cats is None:
+        if cats_sel is None:
             return
+        cats = cats_sel.categories
 
         # 预览：只演练，不写盘
         if self._preview:

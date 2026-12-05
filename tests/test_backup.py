@@ -20,17 +20,23 @@ import pytest
 from core import backup
 
 
-def _make_dataset(root):
-    """造一份带各种文件的数据目录（含不该导出的）。"""
-    os.makedirs(os.path.join(root, "plugins", "demo"), exist_ok=True)
+def _make_dataset(root, settings_dir=None):
+    """造一份带各种文件的数据目录（含不该导出的）。
+
+    :param settings_dir: 插件私有设置的真实目录。
+
+        ⚠ 这个参数不是可有可无的。插件设置**不在数据目录下**——
+        它由 `runtime.plugin_settings_dir()` 决定（源码态是
+        `<项目>/data/plugin_settings`）。老版本的这个辅助函数把设置
+        写在 `root/plugins/demo/settings.json`，那是把"插件本体目录"
+        当成了"设置目录"，正是备份永远显示"插件设置无数据"的同一个误解。
+    """
     os.makedirs(os.path.join(root, "crashes"), exist_ok=True)
     _write_json(os.path.join(root, "config.json"),
                 {"theme_mode": "dark", "panel_alpha": 0.8})
     _write_json(os.path.join(root, "user_state.json"), {"recent": ["(A)"]})
     _write_json(os.path.join(root, "emotion_model_user.json"), {"n": 42})
     _write_json(os.path.join(root, "user_kaomoji.json"), {"mine": ["(B)"]})
-    _write_json(os.path.join(root, "plugins", "demo", "settings.json"),
-                {"k": "v"})
     with open(os.path.join(root, "background.png"), "wb") as f:
         f.write(b"\x89PNG" + b"0" * 200)
     # 不该被导出的
@@ -38,6 +44,8 @@ def _make_dataset(root):
         f.write("1")
     with open(os.path.join(root, "crashes", "last-crash.log"), "w") as f:
         f.write("trace")
+    if settings_dir:
+        _write_json(os.path.join(settings_dir, "demo.json"), {"k": "v"})
 
 
 def _write_json(path, obj):
@@ -51,10 +59,14 @@ def _read_json(path):
         return json.load(f)
 
 
-def test_export_writes_expected_files(tmp_path):
-    """导出包含全部白名单文件，且分类正确。"""
+def test_export_writes_expected_files(tmp_path, isolated_plugin_dirs):
+    """导出包含全部白名单文件，且分类正确。
+
+    ⚠ 插件设置的位置必须显式指定——它不在数据目录下，由
+    `runtime.plugin_settings_dir()` 决定。详见 `_make_dataset` 的说明。
+    """
     root = str(tmp_path / "data")
-    _make_dataset(root)
+    _make_dataset(root, isolated_plugin_dirs["settings"])
     out = str(tmp_path / "b.zip")
 
     ok, msg, m = backup.export_all(root, out, app_version="9.9.9")
@@ -64,7 +76,8 @@ def test_export_writes_expected_files(tmp_path):
     assert "user_state.json" in paths
     assert "emotion_model_user.json" in paths
     assert "background.png" in paths
-    assert "plugins/demo/settings.json" in paths
+    # 插件私设走独立前缀（plugin_settings/xxx.json），不再混在 plugins/ 下
+    assert "plugin_settings/demo.json" in paths
 
     cats = {f["path"]: f["category"] for f in m["files"]}
     assert cats["config.json"] == "settings"
@@ -113,10 +126,11 @@ def test_export_fails_cleanly_on_empty_dir(tmp_path, monkeypatch):
     assert not os.path.exists(str(tmp_path / "b.zip"))
 
 
-def test_roundtrip_restores_everything(tmp_path):
-    """导出 → 破坏 → 导入，数据必须完整回来。"""
+def test_roundtrip_restores_everything(tmp_path, isolated_plugin_dirs):
+    """导出 → 破坏 → 导入，数据必须完整回来（含插件私有设置）。"""
     root = str(tmp_path / "data")
-    _make_dataset(root)
+    settings = isolated_plugin_dirs["settings"]
+    _make_dataset(root, settings)
     out = str(tmp_path / "b.zip")
     ok, _m, _man = backup.export_all(root, out)
     assert ok
@@ -124,14 +138,14 @@ def test_roundtrip_restores_everything(tmp_path):
     # 破坏当前数据
     _write_json(os.path.join(root, "config.json"), {"theme_mode": "light"})
     _write_json(os.path.join(root, "user_state.json"), {})
-    os.remove(os.path.join(root, "plugins", "demo", "settings.json"))
+    os.remove(os.path.join(settings, "demo.json"))
 
     ok, msg, detail = backup.import_all(out, root)
     assert ok, msg
     assert _read_json(os.path.join(root, "config.json"))["theme_mode"] == "dark"
     assert _read_json(os.path.join(root, "user_state.json"))["recent"] == ["(A)"]
-    assert os.path.isfile(
-        os.path.join(root, "plugins", "demo", "settings.json"))
+    # 插件设置要还原到 plugin_settings_dir()，不是数据目录
+    assert os.path.isfile(os.path.join(settings, "demo.json"))
 
 
 def test_import_creates_backup_of_existing_data(tmp_path):

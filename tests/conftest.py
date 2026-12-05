@@ -40,33 +40,56 @@ def _isolate_appdata(tmp_path_factory):
         os.environ["APPDATA"] = old
 
 
-@pytest.fixture(autouse=True)
-def _isolate_plugins_dir(tmp_path, monkeypatch):
-    """把**插件目录**指到一个空临时位置。
+@pytest.fixture
+def isolated_plugin_dirs(tmp_path, monkeypatch):
+    """给**需要测插件内容**的用例用的显式夹具。
 
-    ## 为什么必须隔离
+    与自动夹具的区别：这里会真的建出目录，且允许用例往里写东西。
+    自动夹具只保证"默认是空的"，不需要测插件的用例不受干扰。
 
-    插件本体不在数据目录里，而是由 `core.runtime.plugins_dir()` 决定：
-
-        源码态  <项目根>/plugins     ← 常年躺着示例插件
-        打包态  %APPDATA%/.../plugins
-
-    备份功能会把它当作 `plugin_bodies` 分类一起收集。测试里如果不隔离，
-    任何用临时数据目录跑 `backup.export_all()` 的用例都会**顺手把仓库里的
-    真实示例插件打进去**，导致：
-
-        * "空目录不该导出成功"这类断言失效
-        * 用例数量/体积随仓库里新增的示例插件而变，结果不稳定
-        * 测试会读到工作区的真实文件（违反本文件开头的"绝不写真实磁盘"）
-
-    需要测插件本体的用例，自己 `monkeypatch` 一个带内容的目录即可
-    （`monkeypatch` 会在用例结束后自动还原，优先级高于本夹具）。
+    :return: `{"plugins": 插件本体目录, "settings": 插件设置目录}`
     """
     from core import runtime
 
-    empty = str(tmp_path / "_no_plugins")
-    monkeypatch.setattr(runtime, "plugins_dir", lambda: empty)
-    yield empty
+    plugins = tmp_path / "_plugins"
+    settings = tmp_path / "_plugin_settings"
+    plugins.mkdir(exist_ok=True)
+    settings.mkdir(exist_ok=True)
+    monkeypatch.setattr(runtime, "plugins_dir", lambda: str(plugins))
+    monkeypatch.setattr(runtime, "plugin_settings_dir", lambda: str(settings))
+    return {"plugins": str(plugins), "settings": str(settings)}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_plugins_dir(tmp_path, monkeypatch):
+    """把**插件目录**和**插件设置目录**都指到空临时位置。
+
+    ## 为什么必须隔离
+
+    这两处位置由 `core.runtime` 决定，两种形态下都可能不在数据目录里：
+
+        plugins_dir()          插件本体  源码态 <项目根>/plugins
+        plugin_settings_dir()  私有设置  源码态 <项目根>/data/plugin_settings
+
+    备份会分别把它们当作 `plugin_bodies` 和 `plugins` 两类收集。
+    测试里如果不隔离，任何用临时数据目录跑 `backup.export_all()` 的用例都会
+    **顺手把仓库里的真实示例插件、以及开发机上的真实插件配置打进去**：
+
+        * "空目录不该导出成功"这类断言失效
+        * 用例结果随仓库内容/本机环境而变化，不稳定
+        * 测试会读到工作区的真实文件（违反本文件开头的"绝不写真实磁盘"）
+
+    需要测插件内容或插件设置的用例，自己 `monkeypatch` 一个带内容的目录即可
+    （`monkeypatch` 在用例结束后自动还原，优先级高于本夹具）。
+    """
+    from core import runtime
+
+    empty_plugins = str(tmp_path / "_no_plugins")
+    empty_settings = str(tmp_path / "_no_plugin_settings")
+    monkeypatch.setattr(runtime, "plugins_dir", lambda: empty_plugins)
+    monkeypatch.setattr(runtime, "plugin_settings_dir",
+                        lambda: empty_settings)
+    yield {"plugins": empty_plugins, "settings": empty_settings}
 
 
 @pytest.fixture(scope="session")

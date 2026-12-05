@@ -76,11 +76,9 @@ MATERIAL_FIELDS = (
 )
 CROP_FIELDS = ("crop_x", "crop_y", "crop_w", "crop_h")
 
-
 def all_fields():
     """主题包字段全集（直接取自 theme_fields，无循环依赖）。"""
     return tuple(ALL_FIELDS)
-
 
 class SurfaceSpec:
     """一个界面的外观能力声明。
@@ -123,7 +121,6 @@ class SurfaceSpec:
         return ("SurfaceSpec(%r, own_image=%s, crop=%s, fields=%d)"
                 % (self.key, self.own_image, self.crop, len(self.fields)))
 
-
 # ---------------------------------------------------------------------------
 # 表面登记表
 #
@@ -132,11 +129,9 @@ class SurfaceSpec:
 # ---------------------------------------------------------------------------
 SPECS = {}
 
-
 def _reg(spec):
     SPECS[spec.key] = spec
     return spec
-
 
 #: 主窗口：其余界面的默认外观来源
 _reg(SurfaceSpec(
@@ -176,11 +171,9 @@ _reg(SurfaceSpec(
     image_slot="dialog_background",
 ))
 
-
 def spec(surface):
     """取某个表面的能力声明；未知表面按主窗口处理（安全兜底）。"""
     return SPECS.get(surface) or SPECS["main"]
-
 
 def all_specs():
     """全部表面，主窗口排第一。"""
@@ -188,12 +181,3 @@ def all_specs():
     out.extend(s for k, s in SPECS.items() if k != "main")
     return out
 
-
-def known_surfaces():
-    """全部表面 key。"""
-    return [s.key for s in all_specs()]
-
-
-def image_slot_of(surface):
-    """该表面的独立背景图槽位；None = 不使用独立图。"""
-    return spec(surface).image_slot

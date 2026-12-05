@@ -57,11 +57,9 @@ SEMANTIC_COLORS = {
     },
 }
 
-
 def semantic(dark):
     """取当前明暗下的语义状态色 dict。"""
     return dict(SEMANTIC_COLORS.get("dark" if dark else "light", {}))
-
 
 #: 用户/预设必须提供的核心色。
 #:
@@ -90,7 +88,6 @@ DERIVED_KEYS = (
 #: Theme 暴露的全部颜色字段（style_sheet() 里会引用）
 ALL_COLOR_KEYS = CORE_KEYS + DERIVED_KEYS
 
-
 # ====================================================================
 # 颜色算法
 #
@@ -102,7 +99,6 @@ _HEX_RE = re.compile(r"^#([0-9a-fA-F]{6})$")
 _RGBA_RE = re.compile(
     r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*"
     r"(?:,\s*([\d.]+)\s*)?\)$")
-
 
 def parse_color(spec):
     """把颜色字符串解析成 (r, g, b, a)，a 为 0~1。
@@ -122,12 +118,10 @@ def parse_color(spec):
         return (min(255, r), min(255, g), min(255, b), max(0.0, min(1.0, a)))
     return None
 
-
 def to_hex(rgb):
     """(r,g,b[,a]) -> #RRGGBB。"""
     r, g, b = (int(max(0, min(255, v))) for v in rgb[:3])
     return "#%02x%02x%02x" % (r, g, b)
-
 
 def to_rgba(rgb, alpha=None):
     """(r,g,b[,a]) -> 'rgba(r,g,b,a)' 字符串。"""
@@ -139,7 +133,6 @@ def to_rgba(rgb, alpha=None):
     # 保留两位小数就够，避免 QSS 里出现一长串浮点
     return "rgba(%d,%d,%d,%s)" % (r, g, b, ("%.3f" % a).rstrip("0").rstrip(".") or "0")
 
-
 def mix(c1, c2, t):
     """按 t(0~1) 混合两个颜色；t=0 取 c1，t=1 取 c2。"""
     a = parse_color(c1) or (0, 0, 0, 1.0)
@@ -150,28 +143,23 @@ def mix(c1, c2, t):
     bl = a[2] + (b[2] - a[2]) * t
     return (round(r), round(g), round(bl), 1.0)
 
-
 def lighten(color, amount):
     """向白色靠近 amount(0~1)。"""
     return mix(color, "#ffffff", amount)
 
-
 def darken(color, amount):
     """向黑色靠近 amount(0~1)。"""
     return mix(color, "#000000", amount)
-
 
 def with_alpha(color, alpha):
     """给颜色套一个 alpha，输出 rgba 字符串。"""
     c = parse_color(color) or (0, 0, 0, 1.0)
     return to_rgba((c[0], c[1], c[2]), alpha)
 
-
 def luminance(color):
     """相对亮度（0~1），用于判断某个底色是深还是浅。"""
     c = parse_color(color) or (0, 0, 0, 1.0)
     return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0
-
 
 # ====================================================================
 # 派生色
@@ -247,7 +235,6 @@ def derive(core, dark):
                            else "rgba(0,0,0,0.12)")
     return out
 
-
 def _fallback_core(dark):
     """核心色缺失时的兜底（保证 derive 永远不炸）。"""
     if dark:
@@ -259,7 +246,6 @@ def _fallback_core(dark):
             "text": "#1f1f1f", "text_secondary": "#5c5c5c",
             "accent": "#0067c0", "window_tint": "rgba(255,255,255,0.88)",
             "content_surface": "rgba(255,255,255,0.70)"}
-
 
 def validate_palette(palette):
     """校验一份核心色板；返回 (是否合法, 错误信息列表)。
@@ -279,7 +265,6 @@ def validate_palette(palette):
             errors.append("%s 的颜色值无法解析：%r" % (k, v))
     return (len(errors) == 0), errors
 
-
 # ====================================================================
 # 预设文件
 # ====================================================================
@@ -293,7 +278,6 @@ def presets_path():
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         return os.path.join(here, "data", "themes.json")
 
-
 def user_theme_path():
     """用户自定义主题文件（可写，放在 APPDATA 而非包内）。"""
     try:
@@ -301,7 +285,6 @@ def user_theme_path():
         return os.path.join(app_data_dir(), "user_theme.json")
     except Exception:
         return os.path.join(os.path.expanduser("~"), "kaomoji_user_theme.json")
-
 
 def load_presets(path=None):
     """加载内置预设；文件损坏时返回内置的最小兜底，绝不让程序起不来。
@@ -319,7 +302,6 @@ def load_presets(path=None):
         pass
     return _minimal_presets()
 
-
 def _minimal_presets():
     """兜底：只有经典一套，用代码里的默认值拼出来。"""
     return {
@@ -330,7 +312,6 @@ def _minimal_presets():
             "dark": _fallback_core(True),
         }
     }
-
 
 def _library_preset(preset_id):
     """在主题库（主题市场收藏的主题）里查一套，返回预设形态。
@@ -375,7 +356,6 @@ def _library_preset(preset_id):
         if mode not in out and other in out:
             out[mode] = dict(out[other])
     return out
-
 
 def resolve_palette(preset_id, mode, presets=None, accent=None):
     """取某预设在某明暗下的**完整色板**（含派生色）。
@@ -422,12 +402,10 @@ def resolve_palette(preset_id, mode, presets=None, accent=None):
     full["name"] = p.get("name", preset_id)
     return full
 
-
 def preset_choices(presets=None):
     """给设置页用：[(id, 显示名), ...]，按文件里的顺序。"""
     ps = presets if presets is not None else load_presets()
     return [(pid, (p or {}).get("name", pid)) for pid, p in ps.items()]
-
 
 # ====================================================================
 # 用户自定义主题
@@ -447,7 +425,6 @@ def load_user_theme():
     except Exception:
         return None
 
-
 def save_user_theme(data):
     """写用户自定义主题；返回 (成功, 消息)。"""
     p = user_theme_path()
@@ -459,12 +436,3 @@ def save_user_theme(data):
     except Exception as e:
         return False, "保存失败：%r" % (e,)
 
-
-def delete_user_theme():
-    try:
-        p = user_theme_path()
-        if os.path.isfile(p):
-            os.remove(p)
-        return True
-    except Exception:
-        return False

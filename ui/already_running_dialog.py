@@ -33,17 +33,12 @@ from ctypes import wintypes
 #: 提示窗的独占锁名（防止连点弹出多个提示）
 _PROMPT_MUTEX = "Global\\KaomojiAssistant.AlreadyRunPrompt.v1"
 
-#: 按钮返回值
-IDOK = 1
-IDCANCEL = 2
-
 _TITLE = "颜文字输入辅助器"
 _TEXT = ("颜文字输入辅助器已经在运行了。\n\n"
          "它可能最小化到了系统托盘（看任务栏右下角，"
          "图标可能被折叠在 ^ 里）。")
 _BTN_CLOSE = "关闭弹窗"
 _BTN_OPEN = "打开主面板"
-
 
 def _already_prompting():
     """是否已经有提示窗在显示（连点去重）。"""
@@ -63,7 +58,6 @@ def _already_prompting():
     except Exception:
         return False
 
-
 def show_already_running():
     """弹出"已在运行"提示。
 
@@ -74,7 +68,6 @@ def show_already_running():
         return False
     # TaskDialog 支持自定义按钮文字；不可用时自动退回 MessageBox
     return _show_task_dialog()
-
 
 def _show_task_dialog():
     """用 TaskDialog 弹带自定义按钮的提示（失败则退回 MessageBox）。
@@ -155,7 +148,6 @@ def _show_task_dialog():
     except Exception:
         return _show_messagebox()
 
-
 def _show_messagebox():
     """兜底：普通 MessageBox（按钮文字无法自定义，但至少能提示）。"""
     try:
@@ -171,7 +163,6 @@ def _show_messagebox():
         return False
     except Exception:
         return False
-
 
 def wake_existing_instance():
     """唤醒已经运行的实例（让它显示主面板）。"""

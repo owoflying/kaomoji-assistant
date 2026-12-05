@@ -72,7 +72,6 @@ FONTS = "fonts"          # 字体大小等影响全部窗口排版的变更
 #: 全部 scope
 ALL_SCOPES = (CONFIG, THEME, SURFACE, HOTKEY, AUTOSTART, FONTS)
 
-
 class Handler:
     """一次变更的处理回执。
 
@@ -89,9 +88,7 @@ class Handler:
     def __repr__(self):
         return "Handler(ok=%s, message=%r)" % (self.ok, self.message)
 
-
 OK = Handler(True)
-
 
 class ScopeRouter:
     """按 scope 分派变更。宿主注册 handler，调用方提交意图。
@@ -188,58 +185,3 @@ class ScopeRouter:
         except Exception:
             pass
 
-
-def infer_scopes(changed_keys, surface=None):
-    """从变更的键名推断 scope（**兼容层**，新代码请显式传 scopes）。
-
-    ## 为什么保留它
-
-    现有调用点很多（设置页、开发者页、插件、测试）。一次性全部改成
-    显式声明风险太大，所以留一个推断函数给旧路径用，行为与以前
-    一致；新代码一律显式传。
-
-    ## 推断规则
-
-        theme_* / accent_*              → THEME + SURFACE
-        material_* / panel_alpha /
-        image_opacity / crop_*          → SURFACE（含主窗口时也要重贴主题）
-        hotkey                          → HOTKEY
-        autostart / use_uia_elevation   → AUTOSTART
-        font_* 或 ui_scale              → FONTS + SURFACE
-        surface_overrides                → SURFACE
-
-    ⚠ 推断的局限：`surface_overrides` 变了但**不知道是哪个界面**，
-    只能按"全部界面都重绘"处理。所以外观页这类明确知道界面的调用方
-    **必须**显式传 `surface=`，否则会顺带重绘无关界面。
-    """
-    keys = set(changed_keys or ())
-    scopes = []
-
-    def _add(s):
-        if s not in scopes:
-            scopes.append(s)
-
-    theme_keys = {k for k in keys
-                  if k.startswith(("theme_mode", "theme_preset",
-                                   "accent_mode", "accent_custom"))}
-    if theme_keys:
-        _add(THEME)
-        _add(SURFACE)
-
-    surface_keys = {k for k in keys
-                    if k.startswith(("material_", "panel_alpha",
-                                     "image_opacity", "crop_",
-                                     "surface_overrides"))}
-    if surface_keys:
-        _add(SURFACE)
-
-    if "hotkey" in keys:
-        _add(HOTKEY)
-    if keys & {"autostart", "use_uia_elevation"}:
-        _add(AUTOSTART)
-    if keys & {"ui_scale", "font_scale"} or any(
-            k.startswith("font_") for k in keys):
-        _add(FONTS)
-        _add(SURFACE)
-
-    return scopes

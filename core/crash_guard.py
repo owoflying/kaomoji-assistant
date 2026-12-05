@@ -82,7 +82,6 @@ _installed = False
 #: 保存最近一次异常的完整信息，供"导出报告"使用
 _last_crash = {}
 
-
 def set_dispatch(fn):
     """注入"把可调用对象调度到主线程"的函数。
 
@@ -93,7 +92,6 @@ def set_dispatch(fn):
     global _dispatch_to_main
     _dispatch_to_main = fn
 
-
 def set_alert_callback(fn):
     """注入弹窗函数。
 
@@ -102,7 +100,6 @@ def set_alert_callback(fn):
     """
     global _alert_callback
     _alert_callback = fn
-
 
 def _signature(exc_type, exc_value, tb):
     """异常指纹：类型 + 消息 + 最内层出错位置。
@@ -124,7 +121,6 @@ def _signature(exc_type, exc_value, tb):
             _safe_str(exc_value, 120), where)
     except Exception:
         return "unknown"
-
 
 def _should_alert(sig):
     """判断这次异常是否该弹窗。
@@ -164,7 +160,6 @@ def _should_alert(sig):
     _burst.append(now)
     return True
 
-
 def _collect_context():
     """收集导出报告需要的环境信息。"""
     info = {}
@@ -200,7 +195,6 @@ def _collect_context():
         info["打包运行"] = False
     return info
 
-
 #: 取最近日志的读取器（由 `core.applog` 注入）。
 #:
 #: ## 为什么用注入而不是直接 import
@@ -215,12 +209,10 @@ def _collect_context():
 #: `crash_guard` 只依赖"有一个可调用对象"，不关心它来自哪。
 LOG_READER = None
 
-
 def set_log_reader(fn):
     """注入"取最近日志行"的读取器（`fn(limit) -> str`）。"""
     global LOG_READER
     LOG_READER = fn if callable(fn) else None
-
 
 #: 写日志的函数（由 `core.applog` 注入）。
 #:
@@ -228,12 +220,10 @@ def set_log_reader(fn):
 #: 只依赖"有一个能写日志的可调用对象"。
 LOG_WRITER = None
 
-
 def set_log_writer(fn):
     """注入日志写入器 `fn(level, source, message)`。"""
     global LOG_WRITER
     LOG_WRITER = fn if callable(fn) else None
-
 
 def _write_log(level, source, message):
     """写一条日志（没有注入写入器时静默丢弃）。"""
@@ -244,7 +234,6 @@ def _write_log(level, source, message):
     except Exception:
         pass
 
-
 def _recent_logs(limit=120):
     """取最近若干条日志（没有注入读取器时返回空串）。"""
     if LOG_READER is None:
@@ -254,7 +243,6 @@ def _recent_logs(limit=120):
         return text if isinstance(text, str) else ""
     except Exception:
         return ""
-
 
 def _sanitized_config():
     """当前配置（去掉可能含隐私的字段）。"""
@@ -271,7 +259,6 @@ def _sanitized_config():
         return "\n".join("%s = %r" % (k, cfg[k]) for k in sorted(cfg))
     except Exception:
         return "(序列化失败)"
-
 
 def build_report(exc_type=None, exc_value=None, exc_tb=None, extra=""):
     """生成崩溃报告文本（可直接发给开发者）。"""
@@ -310,7 +297,6 @@ def build_report(exc_type=None, exc_value=None, exc_tb=None, extra=""):
     parts.append("")
     return "\n".join(parts)
 
-
 def export_report(path=None, **kw):
     """把崩溃报告写到文件，返回路径（失败返回 None）。
 
@@ -336,7 +322,6 @@ def export_report(path=None, **kw):
     except Exception:
         return None
 
-
 def _on_main_thread():
     """当前是否在 Qt 主线程上。
 
@@ -352,7 +337,6 @@ def _on_main_thread():
         return QThread.currentThread() == app.thread()
     except Exception:
         return True
-
 
 def _dispatch_alert(fn):
     """把一次弹窗调度到主线程执行；已经在主线程就直接跑。"""
@@ -373,7 +357,6 @@ def _dispatch_alert(fn):
     # 那会触发 "Cannot set parent, new parent is in a different thread"，
     # 进而让整个进程无响应退出，比不弹窗严重得多。
     return
-
 
 def _safe_str(obj, limit=200):
     """把任意对象转成字符串，**绝不抛异常**。
@@ -396,7 +379,6 @@ def _safe_str(obj, limit=200):
     except Exception:
         return "<异常信息过长>"
 
-
 def _safe_traceback(exc_type, exc_value, exc_tb):
     """格式化堆栈，失败时退回简化版本，**绝不抛异常**。"""
     try:
@@ -406,7 +388,6 @@ def _safe_traceback(exc_type, exc_value, exc_tb):
         pass
     # 退化：至少给出类型和消息
     return "%s: %s" % (_safe_str(exc_type, 80), _safe_str(exc_value, 400))
-
 
 def _handle(exc_type, exc_value, exc_tb, source="main"):
     """统一处理一次未捕获异常。
@@ -478,7 +459,6 @@ def _handle(exc_type, exc_value, exc_tb, source="main"):
 
     _dispatch_alert(_show)
 
-
 def last_crash_report():
     """生成"最近一次崩溃"的报告文本（给导出按钮用）。"""
     if not _last_crash:
@@ -487,7 +467,6 @@ def last_crash_report():
         _last_crash.get("exc_type"),
         _last_crash.get("exc_value"),
         _last_crash.get("exc_tb"))
-
 
 def _dump_to_disk(exc_type, exc_value, exc_tb, source="main"):
     """把崩溃信息追加写到一个固定文件里，**不依赖 Qt**。
@@ -527,19 +506,6 @@ def _dump_to_disk(exc_type, exc_value, exc_tb, source="main"):
         return path
     except Exception:
         return None
-
-
-def last_disk_dump():
-    """读取磁盘上最近一次崩溃记录（给排查用）。"""
-    try:
-        from core.runtime import app_data_dir
-
-        path = os.path.join(app_data_dir(), "crashes", "last-crash.log")
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()[-8000:]
-    except Exception:
-        return ""
-
 
 def install():
     """安装崩溃兜底（幂等）。
@@ -613,13 +579,3 @@ def install():
     except Exception:
         pass
 
-
-def uninstall():
-    """还原（仅测试用）。"""
-    global _installed, _alert_callback
-    _installed = False
-    _alert_callback = None
-    _recent.clear()
-    _burst.clear()
-    _last_crash.clear()
-    sys.excepthook = sys.__excepthook__

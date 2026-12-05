@@ -31,7 +31,7 @@
 import os
 
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 
 #: 材质类型 → (显示名, 说明)
 MATERIALS = {
@@ -46,17 +46,14 @@ DEFAULT_MATERIAL = "none"
 #: 各种材质的默认强度（0~100）
 DEFAULT_STRENGTH = 55
 
-
 def material_choices():
     """给设置页用：[(id, 显示名), ...]"""
     return [(k, v[0]) for k, v in MATERIALS.items()]
-
 
 def normalize_material(name):
     """把配置里的材质名归一到合法值。"""
     n = str(name or "").lower()
     return n if n in MATERIALS else DEFAULT_MATERIAL
-
 
 #: 三种材质的**视觉配方**。
 #:
@@ -86,12 +83,10 @@ MATERIAL_RECIPES = {
             "haze": 0.72, "sheen": 0.25},
 }
 
-
 def material_recipe(name):
     """取某种材质的视觉配方（找不到时用 none）。"""
     return MATERIAL_RECIPES.get(normalize_material(name),
                                 MATERIAL_RECIPES["none"])
-
 
 # ====================================================================
 # 背景图加载
@@ -102,17 +97,13 @@ def material_recipe(name):
 #: 支持的图片后缀
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
 
-
 def is_image_file(path):
     """路径后缀是否是支持的图片格式。"""
     return bool(path) and os.path.splitext(str(path))[1].lower() in IMAGE_SUFFIXES
 
-
 #: 命名空间 → 数据目录里的文件名前缀
 #: 主窗口用 "background"，候选条用 "picker_background"——两者互不覆盖。
 SLOT_MAIN = "background"
-SLOT_PICKER = "picker_background"
-
 
 def copy_background(source, slot=SLOT_MAIN):
     """把用户选的背景图复制到数据目录，返回 (成功, 目标路径或错误)。
@@ -156,7 +147,6 @@ def copy_background(source, slot=SLOT_MAIN):
     except Exception as e:
         return False, "复制失败：%r" % (e,)
 
-
 def background_path(slot=SLOT_MAIN):
     """取某个命名空间的背景图路径；没设置时返回 None。"""
     try:
@@ -171,7 +161,6 @@ def background_path(slot=SLOT_MAIN):
         pass
     return None
 
-
 def clear_background(slot=SLOT_MAIN):
     """删除某个命名空间的背景图。返回是否删掉了。"""
     p = background_path(slot)
@@ -182,7 +171,6 @@ def clear_background(slot=SLOT_MAIN):
         return True
     except Exception:
         return False
-
 
 # ====================================================================
 # 背景图裁切（"只显示图片的一部分"）
@@ -214,7 +202,6 @@ def normalize_crop(crop):
     h = max(0.05, min(1.0 - y, h))
     return (x, y, w, h)
 
-
 def crop_rect_px(img_size, crop):
     """把相对裁切比例换算成像素矩形（QRect）。"""
     from PySide6.QtCore import QRect
@@ -226,7 +213,6 @@ def crop_rect_px(img_size, crop):
         return QRect(0, 0, iw, ih)
     return QRect(int(x * iw), int(y * ih),
                  max(1, int(w * iw)), max(1, int(h * ih)))
-
 
 # ====================================================================
 
@@ -259,7 +245,6 @@ def _apply_blur(img, radius):
     except Exception:
         # 模糊失败就用原图，不能让窗口画不出来
         return img
-
 
 def _apply_haze(img, strength, max_alpha=0.72, dark=False):
     """雾化：叠一层偏白的雾气，把画面压成朦胧色块。
@@ -309,7 +294,6 @@ def _apply_haze(img, strength, max_alpha=0.72, dark=False):
 
     p.end()
     return out
-
 
 def _apply_grain(img, strength, density=2):
     """叠加细颗粒噪点（磨砂玻璃的"砂"感）。
@@ -369,7 +353,6 @@ def _apply_grain(img, strength, density=2):
     q.end()
     return out
 
-
 def _apply_fog(img, strength):
     """雾化：叠一层半透明的白/黑，把画面压柔和。"""
     out = img.copy()
@@ -384,7 +367,6 @@ def _apply_fog(img, strength):
                QColor(255, 255, 255, a) if light_bg else QColor(0, 0, 0, a))
     p.end()
     return out
-
 
 def _apply_color_adjust(img, saturate=1.0, brightness=1.0, contrast=1.0):
     """调整饱和度 / 亮度 / 对比度 —— **全部用 Qt 原生绘制组合实现**。
@@ -452,7 +434,6 @@ def _apply_color_adjust(img, saturate=1.0, brightness=1.0, contrast=1.0):
 
     p.end()
     return out
-
 
 def render_background(size, material="none", strength=DEFAULT_STRENGTH,
                       image_path=None, fallback_color=None,
@@ -569,83 +550,7 @@ def render_background(size, material="none", strength=DEFAULT_STRENGTH,
     out = QPixmap.fromImage(canvas)
     return out if not out.isNull() else QPixmap(w, h)
 
-
-def soft_light_overlay(size, dark=False, alpha=36):
-    """给背景叠一层很淡的斜向高光，增加"玻璃"质感。
-
-    :param alpha: 高光最亮处的透明度（0~255）
-    """
-    layer = QPixmap(max(1, size.width()), max(1, size.height()))
-    layer.fill(Qt.transparent)
-    p = QPainter(layer)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    w, h = layer.width(), layer.height()
-    grad = QLinearGradient(0, 0, w * 0.6, h)
-    if dark:
-        grad.setColorAt(0, QColor(255, 255, 255, max(6, alpha // 3)))
-        grad.setColorAt(1, QColor(0, 0, 0, 0))
-    else:
-        grad.setColorAt(0, QColor(255, 255, 255, alpha))
-        grad.setColorAt(1, QColor(255, 255, 255, 0))
-    p.fillRect(0, 0, w, h, grad)
-    p.end()
-    return layer
-
-
 # ====================================================================
 # 内部元素（卡片/输入框）的材质
 # ====================================================================
 
-def render_inner_surface(size, material="none", strength=DEFAULT_STRENGTH,
-                         base_color="#ffffff"):
-    """渲染"卡片/输入框"这类**内部小面板**的材质底。
-
-    ## 与窗口背景的区别
-
-    窗口背景是一整张图（或模糊后的图），内部元素只是它上面的**半透明
-    小面板**。所以这里不做"从背景图裁一块再模糊"——那样每张卡片都要
-    独立裁剪+模糊，页面上一二十张卡片会卡死。
-
-    实际做法是：内部元素只做**材质感的表面处理**（磨砂颗粒 / 雾化
-    叠层 / 轻微模糊带来的柔化），叠在窗口背景之上。
-
-    这样视觉上能看出"卡片也是玻璃的"，但成本只有一次小尺寸渲染，
-    而且尺寸很小（几百像素），单张 2~5ms。
-
-    :param base_color: 卡片本身的基础色（主题 card 色），作为叠层基准
-    """
-    w = max(1, int(size.width()))
-    h = max(1, int(size.height()))
-    mat = normalize_material(material)
-    strength = max(0, min(100, int(strength)))
-
-    canvas = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-    # 内部面板保持半透明：既能透出窗口背景，又有自己的"玻璃层"
-    # 材质越强、越"厚"，不透明度越高
-    base_alpha = int(120 + strength * 0.9)      # 120~210
-    base_alpha = max(0, min(255, base_alpha))
-    c = QColor(base_color)
-    c.setAlpha(base_alpha)
-    canvas.fill(c)
-
-    if mat == "frosted":
-        # 磨砂：叠细颗粒，模拟毛砂表面的漫反射
-        canvas = _apply_grain(canvas, 10 + strength * 0.25)
-    elif mat == "fog":
-        # 雾化：再叠一层更白的雾，让面板更"朦胧"
-        canvas = _apply_fog(canvas, int(strength * 0.5))
-    elif mat == "blur":
-        # 毛玻璃：内部面板没有可模糊的自身内容，用极轻的柔化 +
-        # 一层微亮叠加来暗示"玻璃厚度"
-        out = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-        out.fill(Qt.transparent)
-        p = QPainter(out)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.drawImage(0, 0, canvas)
-        p.fillRect(out.rect(),
-                   QColor(255, 255, 255, int(strength * 0.25)))
-        p.end()
-        canvas = out
-
-    pm = QPixmap.fromImage(canvas)
-    return pm if not pm.isNull() else QPixmap(w, h)

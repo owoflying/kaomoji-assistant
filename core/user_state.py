@@ -51,9 +51,6 @@ WEIGHT_HOUR = 0.9
 #: 拿它去影响排序纯属噪声。见 `hour_affinity` 的说明。
 HOUR_MIN_BUCKET_SAMPLES = 8
 
-#: 时段环境加成权重：推荐时如果条目属于当前时段场景，额外加分。
-WEIGHT_SCENE = 0.8
-
 #: 网络分数换算到「线性分」的量纲系数。
 #:
 #: 线性分的大致范围：freq ≈ 0~2.3，rec ≈ 0~1，hour ≈ 0~1，
@@ -79,7 +76,6 @@ NEGATIVE_TARGET = 0.15
 #: 本模块和 `core/rank_net.py` 都引用它，不再是两者互相 import。
 from core.time_buckets import HOUR_BUCKETS, hour_bucket  # noqa: E402,F401
 
-
 #: 时段桶 → 对应的时间场景名（与 kaomoji.json 里的 scenes 对齐）
 BUCKET_SCENE = {
     "dawn": "greeting",
@@ -89,7 +85,6 @@ BUCKET_SCENE = {
     "evening": "farewell",
     "night": "night",
 }
-
 
 def _log1p(x):
     """log(1+x)，对 x<=0 安全返回 0。
@@ -106,7 +101,6 @@ def _log1p(x):
         return 0.0
     import math
     return math.log1p(x)
-
 
 class UserState(QObject):
     """记录最近使用与收藏夹，并在变更时发出 changed 信号。

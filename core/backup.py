@@ -194,11 +194,9 @@ CATEGORY_INFO = {
 #: 全部可导出的分类（按展示顺序）
 ALL_CATEGORIES = CATEGORY_ORDER
 
-
 def category_label(cat):
     """分类 id → 中文名（未知分类原样返回）。"""
     return CATEGORY_LABELS.get(cat, cat or "其它")
-
 
 def normalize_categories(categories):
     """把用户给的分类集合规范化成有序 tuple；None 表示"全部"。
@@ -224,19 +222,15 @@ def normalize_categories(categories):
             seen.append(c)
     return tuple(c for c in CATEGORY_ORDER if c in seen)
 
-
 def _now():
     return datetime.datetime.now()
-
 
 def _stamp():
     return _now().strftime("%Y%m%d-%H%M%S")
 
-
 def default_name():
     """默认导出文件名（带时间戳，避免覆盖）。"""
     return "kaomoji-backup-%s.zip" % _stamp()
-
 
 def _plugins_root(data_dir):
     """插件本体所在目录。
@@ -263,7 +257,6 @@ def _plugins_root(data_dir):
         # 兜底：按"数据目录下的 plugins"猜（打包态即如此）
         return os.path.join(data_dir, "plugins")
 
-
 def _walk_plugin_dir(pdir):
     """列出一个插件目录里**该进备份**的文件（相对路径列表, 总字节）。"""
     files = []
@@ -285,7 +278,6 @@ def _walk_plugin_dir(pdir):
             except Exception:
                 pass
     return sorted(files), size
-
 
 def list_plugins(data_dir):
     """列出本机的插件（供界面逐插件勾选）。
@@ -322,7 +314,6 @@ def list_plugins(data_dir):
         out.append(meta)
     return out
 
-
 def normalize_plugins(plugins):
     """规范化插件 id 筛选：None 表示全部，[] 表示空，其余去重排序。
 
@@ -339,7 +330,6 @@ def normalize_plugins(plugins):
             seen.add(s)
             out.append(s)
     return tuple(sorted(out))
-
 
 def _plugin_settings_root(data_dir):
     """插件**私有设置**所在目录。
@@ -368,7 +358,6 @@ def _plugin_settings_root(data_dir):
         return runtime.plugin_settings_dir()
     except Exception:
         return os.path.join(data_dir, "plugin_settings")
-
 
 def collect(data_dir, categories=None, plugins=None):
     """扫描数据目录（以及插件目录），返回实际存在的可导出项。
@@ -455,7 +444,6 @@ def collect(data_dir, categories=None, plugins=None):
                             "插件 %s" % (meta["name"] or pid)))
     return out
 
-
 def survey(data_dir, plugins=None):
     """**不做任何写入**地统计本机有哪些分类、各有多少文件多大。
 
@@ -502,7 +490,6 @@ def survey(data_dir, plugins=None):
             })
         buckets["plugin_bodies"]["plugins"] = detail
     return buckets
-
 
 def manifest_by_category(manifest):
     """把 manifest 的 files 按分类聚合成 `survey()` 同构的结构。
@@ -552,7 +539,6 @@ def manifest_by_category(manifest):
         buckets["plugin_bodies"]["plugins"] = sorted(
             acc.values(), key=lambda x: x["id"])
     return buckets
-
 
 def export_all(data_dir, out_path, app_version="", categories=None,
                plugins=None):
@@ -625,7 +611,6 @@ def export_all(data_dir, out_path, app_version="", categories=None,
 
     return (True, "已导出 %d 个文件" % len(items), manifest)
 
-
 def inspect(package_path):
     """只读检查一个备份包，不写任何东西。
 
@@ -659,7 +644,6 @@ def inspect(package_path):
     except Exception as e:
         return (False, "读取备份包失败：%s" % e, None)
 
-
 def _safe_relpath(rel):
     """校验包内路径，挡住 zip slip（`../` 逃逸）。
 
@@ -672,7 +656,6 @@ def _safe_relpath(rel):
     if norm.startswith("../") or norm == ".." or "/../" in norm:
         return None
     return norm
-
 
 def import_all(package_path, data_dir, make_backup=True, categories=None,
                plugins=None):
@@ -803,7 +786,6 @@ def import_all(package_path, data_dir, make_backup=True, categories=None,
         detail["plugins"] = pids
     return (True, msg, detail)
 
-
 def _target_path(rel, data_dir):
     """包内路径 → (落盘绝对路径, 展示用路径)；不合法返回 None。
 
@@ -869,7 +851,6 @@ def _target_path(rel, data_dir):
         return None
     return dst, rel
 
-
 def _category_of(rel):
     """规范化后的相对路径属于哪个分类；不属于任何分类返回 None。"""
     rel = str(rel or "").replace("\\", "/")
@@ -884,7 +865,6 @@ def _category_of(rel):
         if rel == sub or rel.startswith(sub + "/"):
             return cat
     return None
-
 
 def _is_allowed(rel):
     """rel（已规范化）是否在白名单内。"""
@@ -903,7 +883,6 @@ def _is_allowed(rel):
         if rel.startswith(sub + "/"):
             return True
     return False
-
 
 def summarize(manifest):
     """把 manifest 变成「分类 → 文件数/大小」的可读摘要。
@@ -928,7 +907,6 @@ def summarize(manifest):
             out.append((category_label(cat), n, size))
     return out
 
-
 def human_size(n):
     """字节数 → 人类可读。"""
     try:
@@ -941,11 +919,3 @@ def human_size(n):
         n /= 1024.0
     return "%.1f GB" % n
 
-
-def read_text_member(package_path, member):
-    """读取包内某个文本文件（调试/检查用）。"""
-    try:
-        with zipfile.ZipFile(package_path, "r") as zf:
-            return zf.read(member).decode("utf-8", "replace")
-    except Exception:
-        return ""

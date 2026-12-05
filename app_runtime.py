@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QMessageBox, QSystemTrayIcon
 from core import autostart, runtime, uia_elevation, win_utils
 from core.app_icon import make_icon
 from core.applog import LOG_BUFFER, append_log
-from core.config_store import DEFAULT_CONFIG, load_config, save_config
+from core.config_store import DEFAULT_CONFIG, save_config
 from core.emotion_monitor import EmotionMonitor
 from core.hotkey import NativeHotkeyManager
 from core.injector import KaomojiInjector
@@ -60,8 +60,6 @@ except Exception:               # pragma: no cover - COM 不可用
 HOTKEY_DEFAULT = DEFAULT_CONFIG["hotkey"]
 # 「跟随系统」主题的轮询间隔：系统主题变化没有可靠的回调，只能低频轮询
 SYSTEM_THEME_POLL_MS = 3000
-# 因外部点击/继续打字关闭面板后，热键在此时长内视为同一次关闭，避免抖动重开
-DISMISS_GUARD_SEC = 0.4
 
 #: 只影响「绘制」而不影响「布局/控件结构」的配置项。
 #:
@@ -86,7 +84,6 @@ _LIGHT_CHANGE_KEYS = frozenset({
     "material_image_opacity",
 })
 
-
 def _glass_enabled(config):
     """材质开启 → 控件用玻璃样式（底色透、边框高光）。
 
@@ -103,7 +100,6 @@ def _glass_enabled(config):
         return material_active(prof, background_path())
     except Exception:
         return False
-
 
 def _apply_tooltip_palette(app, theme):
     """把主题交给自绘 tooltip（并保留调色板兜底）。
@@ -168,7 +164,6 @@ def _apply_tooltip_palette(app, theme):
     except Exception:
         pass
 
-
 def _valid_item_pool(data, user_kao, triggers):
     """「合法条目」集合：内置库 + 插件数据源 + 我的颜文字 + 快捷短语输出。
 
@@ -181,7 +176,6 @@ def _valid_item_pool(data, user_kao, triggers):
         pool += triggers.outputs()
     return pool
 
-
 class DevEventBus(QObject):
     """开发者模式事件总线：把核心组件的关键事件聚合为统一信号，供开发者标签页订阅。
 
@@ -191,7 +185,6 @@ class DevEventBus(QObject):
 
     def log(self, level, source, message):
         self.event.emit(level, source, message)
-
 
 class AppRuntime:
     """持有全部运行期组件，并负责它们之间的信号接线与配置应用。"""
@@ -2440,7 +2433,3 @@ class AppRuntime:
         except Exception as e:
             append_log("warn", "update", "更新弹窗失败：%s" % e)
 
-
-def create_runtime(app, config=None):
-    """按当前磁盘配置构建运行时（供入口与测试共用）。"""
-    return AppRuntime(app, config if config is not None else load_config())

@@ -24,7 +24,6 @@ from PySide6.QtGui import QFont
 
 from core.theme_presets import ALL_COLOR_KEYS
 
-
 # ====================================================================
 # 设计令牌（单位 px，遵循 WinUI 3 规范）
 # ====================================================================
@@ -37,21 +36,6 @@ RADIUS_WINDOW = 8       # 主窗口
 #: 控件高度三档（WinUI 3 的 ControlSize 语义）
 HEIGHT_COMPACT = 24
 HEIGHT_STANDARD = 32
-HEIGHT_LARGE = 40
-
-#: 间距标尺（8px 网格，WinUI 3 用 4/8/12/16/24 这几档）
-SPACE_XS = 4
-SPACE_SM = 8
-SPACE_MD = 12
-SPACE_LG = 16
-SPACE_XL = 24
-
-#: 字号
-FONT_CAPTION = 12
-FONT_BODY = 14
-FONT_SUBTITLE = 20
-FONT_TITLE = 28
-
 
 #: 全局当前主题名（light/dark）。给只需要明暗的地方用。
 _current_theme_name = "light"
@@ -69,82 +53,6 @@ _current_theme_name = "light"
 #: 所以除了名字，还要把完整色板存一份。`set_app_theme` 收到 Theme 对象时
 #: 一并保存；只收到字符串时（旧调用点）清空缓存，让读取方退回按名字构造。
 _current_theme_obj = None
-
-
-def glass_menu_style(t):
-    """托盘菜单的玻璃渐变 QSS。
-
-    ## 为什么放在这里
-
-    配色属于"主题定义"，应该和 `menu_style` 等同处一个文件。
-    `ui/glass_menu.py` 只有控件行为，不该写颜色常量。
-
-    ## 渐变方向
-
-    `x1:0,y1:0 → x2:0,y2:1` 从上到下：顶部亮、底部暗，
-    模拟光从上方打下——这就是"釉面玻璃"的观感。
-
-    ## 为什么用不透明色
-
-    QMenu 是独立顶层窗口，`WA_TranslucentBackground` + 自绘透明度
-    在 offscreen / 某些 Windows 主题下会变成**全透明不可点**。
-    这里全部用不透明色，只靠明暗层次营造质感，稳定可靠。
-    """
-    def _hex(color, fallback):
-        try:
-            if isinstance(color, str) and color.startswith("#") and len(color) >= 7:
-                return color[:7]
-        except Exception:
-            pass
-        return fallback
-
-    dark = bool(getattr(t, "dark", False))
-    accent = _hex(getattr(t, "accent", None), "#0078d4")
-    text = _hex(getattr(t, "text", None),
-                "#f3f3f3" if dark else "#1a1a1a")
-
-    if dark:
-        top, bottom = "#2b2b30", "#1a1a1d"
-        border, hover = "#3d3d44", "#3a3a44"
-        separator = "#45454d"
-    else:
-        top, bottom = "#fafafa", "#ececec"
-        border, hover = "#d5d5d5", "#e4e4e4"
-        separator = "#d0d0d0"
-
-    return f"""
-        QMenu {{
-            background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 {top}, stop:1 {bottom});
-            border: 1px solid {border};
-            border-radius: 8px;
-            padding: 6px;
-            color: {text};
-            font-size: 13px;
-        }}
-        QMenu::item {{
-            background: transparent;
-            padding: 8px 22px 8px 14px;
-            border-radius: 5px;
-            color: {text};
-        }}
-        QMenu::item:selected {{
-            background: {accent};
-            color: #ffffff;
-        }}
-        QMenu::item:hover:!selected {{
-            background: {hover};
-        }}
-        QMenu::item:disabled {{
-            color: #888888;
-        }}
-        QMenu::separator {{
-            height: 1px;
-            background: {separator};
-            margin: 4px 12px;
-        }}
-    """
-
 
 def _glass_controls_css(t):
     """材质开启时给按钮/输入框追加的"玻璃控件"规则。
@@ -214,7 +122,6 @@ def _glass_controls_css(t):
         }}
         """
 
-
 def set_app_theme(name_or_theme, theme_obj=None):
     """设置当前应用主题，供独立对话框/弹出层在无法取父级时读取。
 
@@ -236,11 +143,9 @@ def set_app_theme(name_or_theme, theme_obj=None):
     _current_theme_name = resolve_theme_name(name_or_theme)
     _current_theme_obj = theme_obj
 
-
 def current_theme_name():
     """返回当前应用主题名（light/dark）。"""
     return _current_theme_name
-
 
 def current_theme():
     """返回当前应用的**完整主题对象**。
@@ -257,7 +162,6 @@ def current_theme():
         return _current_theme_obj
     # Theme 类在本函数之后才定义，运行时才解析名字——这是安全的
     return globals()["Theme"](_current_theme_name)
-
 
 def system_theme_name():
     r"""读取 Windows 系统当前主题：返回 light 或 dark。
@@ -277,14 +181,12 @@ def system_theme_name():
     except Exception:
         return "light"
 
-
 def resolve_theme_name(name):
     """把配置中的主题名解析为实际生效的 light/dark（system 会跟随系统）。"""
     n = str(name).lower()
     if n == "system":
         return system_theme_name()
     return "dark" if n == "dark" else "light"
-
 
 def theme_mode_of(config):
     """从配置 dict 里取明暗模式名（兼容旧 theme 键），不解析 system。
@@ -299,14 +201,12 @@ def theme_mode_of(config):
     v = str(v).lower()
     return v if v in ("light", "dark", "system") else "light"
 
-
 def resolved_mode_of(config):
     """从配置 dict 里取**解析后**的明暗（system 已跟随系统）。
 
     绝大部分 UI 代码该用这个：它保证拿到的永远是 light 或 dark。
     """
     return resolve_theme_name(theme_mode_of(config))
-
 
 class Theme:
     """当前主题色板。
@@ -872,7 +772,6 @@ class Theme:
         {glass_css}
         """
 
-
     def menu_style(self, glass=False):
         """QMenu 专属样式表（菜单项/分隔符），供托盘菜单等独立弹出菜单显式 setStyleSheet。
 
@@ -911,7 +810,6 @@ class Theme:
         }}
         """
 
-
 def kaomoji_font(size=14):
     """返回适合渲染颜文字（含全角括号、片假名、特殊符号、emoji）的字体栈。
 
@@ -931,7 +829,6 @@ def kaomoji_font(size=14):
     f.setPointSize(size)
     return f
 
-
 def child_theme_qss(theme, own_stylesheet=""):
     """给外部（插件）提供的子控件拼出「完整主题 QSS + 自身规则」的样式表。
 
@@ -943,7 +840,6 @@ def child_theme_qss(theme, own_stylesheet=""):
     base = theme.style_sheet()
     own = (own_stylesheet or "").strip()
     return base + ("\n" + own if own else "")
-
 
 def apply_child_theme(widget, theme):
     """把 widget 现有的自定义样式重排到「完整主题 QSS 之后」，保住级联。
@@ -965,7 +861,6 @@ def apply_child_theme(widget, theme):
         widget.setStyleSheet(child_theme_qss(theme, own))
     except RuntimeError:
         pass  # C++ 对象已销毁
-
 
 def parse_color(spec):
     """把主题里的 rgba()/hex 颜色字符串安全地转成 QColor。

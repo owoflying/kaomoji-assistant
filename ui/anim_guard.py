@@ -46,7 +46,6 @@
 """
 from PySide6.QtCore import QAbstractAnimation
 
-
 def target_alive(anim):
     """动画的目标对象是否还活着。
 
@@ -70,7 +69,6 @@ def target_alive(anim):
         # 动画自己已经被删了
         return False
 
-
 def safe_start(anim):
     """启动动画；目标已失效时静默跳过。
 
@@ -89,17 +87,6 @@ def safe_start(anim):
         return True
     except RuntimeError:
         return False
-
-
-def stop_safely(anim):
-    """停止动画；动画或目标已失效时不报错。"""
-    if anim is None:
-        return
-    try:
-        anim.stop()
-    except RuntimeError:
-        pass
-
 
 def deferred_start(anim, delay_ms, on_skipped=None):
     """延迟启动，且到点时重新检查目标是否还活着。
@@ -146,7 +133,6 @@ def deferred_start(anim, delay_ms, on_skipped=None):
     _PENDING.add(timer)
     timer.start(int(max(0, delay_ms)))
     return timer
-
 
 #: 正在等待触发的延迟启动定时器。
 #:

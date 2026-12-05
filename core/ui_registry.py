@@ -24,13 +24,11 @@
 import re
 import weakref
 
-
 # 由「类型名[序号]」逐级拼接而成，例如 home/Card[2]/QLabel[0]
 _PATH_STEP_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]$")
 
 # 路径分隔符
 SEP = "/"
-
 
 def _is_alive(widget):
     """Qt C++ 对象是否仍然有效（Python 包装器可能还活着但底层已销毁）。"""
@@ -44,7 +42,6 @@ def _is_alive(widget):
             return bool(widget)
         except RuntimeError:
             return False
-
 
 class UiRegistry:
     """id -> 控件 的登记表，负责稳定定位与路径生成。
@@ -259,10 +256,6 @@ class UiRegistry:
             counts[tname] = idx + 1
             yield from self._walk_node("%s%s%s[%d]" % (path, SEP, tname, idx), child)
 
-
 #: 进程级默认登记表（由 AppRuntime 创建并注入窗口）
 _default = UiRegistry()
 
-
-def default_registry():
-    return _default

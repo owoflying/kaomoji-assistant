@@ -53,7 +53,6 @@ ELEVATE_GUARD = "KAOMOJI_ELEVATE_GUARD"
 _SW_SHOWNORMAL = 1
 _ERROR_CANCELLED = 1223
 
-
 class ElevateResult:
     """一次提权申请的结果。
 
@@ -77,20 +76,10 @@ class ElevateResult:
         return "<ElevateResult started=%s cancelled=%s code=%s>" % (
             self.started, self.cancelled, self.error_code)
 
-
-def is_elevated():
-    """当前进程是否已提权到管理员（High 完整性）。"""
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
 #: 源码态（python main.py）不支持 UIA 提权的说明
 SOURCE_MODE_MESSAGE = (
     "源码运行（python main.py）不支持 UIA 提权："
     "提权后只能启动 python.exe 而不是本程序。请使用打包后的 exe。")
-
 
 def is_supported():
     """当前形态是否支持 UIA 提权 / 提权申请。
@@ -106,7 +95,6 @@ def is_supported():
         return False
     return bool(getattr(sys, "frozen", False))
 
-
 def unsupported_reason():
     """不支持提权时返回原因文案；支持时返回空串。"""
     if sys.platform != "win32":
@@ -115,21 +103,17 @@ def unsupported_reason():
         return SOURCE_MODE_MESSAGE
     return ""
 
-
 def guard_is_active():
     """本次启动是否由"提权申请"引发（用于防循环）。"""
     return os.environ.get(ELEVATE_GUARD) == "1"
-
 
 def mark_guarded():
     """标记当前进程是提权启动的。"""
     os.environ[ELEVATE_GUARD] = "1"
 
-
 def clear_guard():
     """清除标记（下一次用户主动操作时允许再次申请）。"""
     os.environ.pop(ELEVATE_GUARD, None)
-
 
 def request_elevation(args=None):
     """弹 UAC 申请管理员权限，成功后以管理员身份**启动新实例**。
@@ -185,7 +169,6 @@ def request_elevation(args=None):
         message="提权启动失败（ShellExecute 返回 %d）" % code,
     )
 
-
 def _quote_args(args):
     """把参数列表拼成命令行字符串，含空格的参数加引号。"""
     out = []
@@ -198,7 +181,6 @@ def _quote_args(args):
         else:
             out.append(s)
     return " ".join(out)
-
 
 def spawn_with_guard(args=None):
     """以提权方式启动新实例，并把"防循环标记"通过环境变量传过去。

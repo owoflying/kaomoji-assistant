@@ -57,13 +57,11 @@ NEG = ["不", "没", "一点都不", "并不", "根本不", "完全不", "从来
 #: 程度词
 DEGREE = ["很", "非常", "特别", "有点", "稍微", "实在", "真的", "超级"]
 
-
 def _phrase(w, degree=True):
     """造一个情绪短语。"""
     if degree and random.random() < 0.6:
         return random.choice(DEGREE) + w
     return w
-
 
 def gen_positive():
     """肯定句：{我/今天} {程度} {情绪词}。标签就是该情绪。"""
@@ -84,7 +82,6 @@ def gen_positive():
                 ])
                 out.append((tpl.strip(), emo))
     return out
-
 
 def gen_negated():
     """否定句：{否定词} {情绪词}。标签是**相反**的情绪。
@@ -113,7 +110,6 @@ def gen_negated():
                 ])
                 out.append((tpl, tgt))
     return out
-
 
 def gen_turn():
     """转折句：虽然{A}但是{B}。标签取**后半句** B 的情绪。
@@ -159,7 +155,6 @@ def gen_turn():
         out.append(("虽然%s，但整体还是%s的" % (wa, wb), b))
     return out
 
-
 def gen_question():
     """疑问句 -> 思考。"""
     out = []
@@ -171,16 +166,6 @@ def gen_question():
             out.append((random.choice(["", "嗯", "我问问，"]) + s
                         + random.choice(["？", "?", "呢？"]), "思考"))
     return out
-
-
-def gen_neutral():
-    """无情绪句：标签设为「思考」是错的。
-
-    网络没有"其他"类，所以这类句子只能靠置信度阈值过滤——
-    训练时**不给**标签，避免教它瞎猜。这里返回空。
-    """
-    return []
-
 
 def gen_short():
     """短句 / 口头禅（常见高频表达）。"""
@@ -201,7 +186,6 @@ def gen_short():
         ("好困", "疲惫"), ("躺平", "疲惫"), ("emo了", "疲惫"),
     ]
     return data
-
 
 def gen_intensive():
     """强化易混场景：同一个词在不同语境下情绪不同。
@@ -255,7 +239,6 @@ def gen_intensive():
             out.append(("真的%s到不行" % w, emo))
     return out
 
-
 def gen_negation_intensive():
     """**重点强化否定**：这是网络相对关键词匹配的核心优势，必须学扎实。
 
@@ -287,7 +270,6 @@ def gen_negation_intensive():
                 ):
                     out.append((tpl, tgt))
     return out
-
 
 def gen_none():
     """**无情绪**的句子（闲聊 / 陈述 / 普通提问 / 事务性）。
@@ -436,7 +418,6 @@ def gen_none():
 
     return out
 
-
 def gen_colloquial():
     """口语化夸奖 / 日常情绪表达（网络训练时最容易漏的一类）。
 
@@ -496,7 +477,6 @@ def gen_colloquial():
     out.extend(slang)
     return out
 
-
 def gen_degree_patterns():
     """**程度补语**句式：「X得不得了」「气到X」「X翻了」。
 
@@ -555,7 +535,6 @@ def gen_degree_patterns():
         for w in ["高兴", "开心", "快乐"]:
             out.append((tpl % w, "伤心"))
     return out
-
 
 def gen_turn_realistic():
     """**真实语料风格的转折句**——针对独立语料里失败的那 10 个样本。
@@ -639,7 +618,6 @@ def gen_turn_realistic():
         out.append(("%s，%s" % (a, b), emo))
 
     return out
-
 
 #: **真实口语表达式**：从泛化测试里收集的真实句子。
 #:
@@ -733,7 +711,6 @@ REAL_EXPRESSIONS = [
     ("我改完发你", "__NONE__"), ("这个模块谁负责", "__NONE__"),
 ]
 
-
 def gen_real_expressions():
     """把真实口语表达式**做轻量变形**后加入训练集。
 
@@ -753,7 +730,6 @@ def gen_real_expressions():
             if v != text:
                 out.append((v, emo))
     return out
-
 
 def build_dataset(max_turn=900):
     """组装训练集。
@@ -795,7 +771,6 @@ def build_dataset(max_turn=900):
     random.shuffle(data)
     return data
 
-
 def _holdout_score(net):
     """用独立评测语料打分（不参与训练），返回准确率百分比。"""
     try:
@@ -809,7 +784,6 @@ def _holdout_score(net):
         if got == expect:
             ok += 1
     return 100.0 * ok / len(CASES)
-
 
 def train_multi(seeds=(7, 13, 23, 37, 51), epochs=40, lr=0.08, patience=8):
     """多随机种子各训一次，保留独立语料上最好的那个。
@@ -847,7 +821,6 @@ def train_multi(seeds=(7, 13, 23, 37, 51), epochs=40, lr=0.08, patience=8):
     print("=" * 56)
     net = best[2]
     return net, None
-
 
 def train(epochs=40, lr=0.08, early_stop=True, patience=8, seed=7):
     """训练。**默认开启早停**：用独立语料监控，过拟合就回滚。
@@ -930,7 +903,6 @@ def train(epochs=40, lr=0.08, early_stop=True, patience=8, seed=7):
     net.trained_samples = len(data)
     return net, data
 
-
 def evaluate(net, data):
     """训练集检出率 + **独立评测语料**上的真实表现。
 
@@ -973,7 +945,6 @@ def evaluate(net, data):
     print("  %-12s %2d/%2d  %3.0f%%"
           % ("合计", ok, tot, 100.0 * ok / max(1, tot)))
 
-
 def main():
     """默认多轮训练挑最佳；`--single` 只训一次（调试用）。"""
     if "--single" in sys.argv:
@@ -994,7 +965,6 @@ def main():
         print("保存失败")
         return 1
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

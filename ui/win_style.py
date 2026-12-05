@@ -27,21 +27,6 @@ except Exception:  # 非 Windows 或 API 不可用
     _has_dwm = False
     DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 
-
-def is_win11():
-    """当前是否 Windows 11（build 22000+）。"""
-    import sys
-
-    if sys.platform != "win32":
-        return False
-    try:
-        return sys.getwindowsversion().build >= 22000
-    except Exception:
-        return False
-
-
-
-
 def apply_dark_mode(hwnd, dark=True):
     """开启/关闭沉浸式深色模式（影响系统绘制的部分，如右键菜单）。"""
     if not _has_dwm:

@@ -25,8 +25,6 @@
 新增外观字段只要：在本文件加默认值 + 取值范围。`DEFAULT_PROFILE`、
 `ALL_FIELDS`、归一化、外观页渲染、覆盖层快照全部自动跟上。
 """
-import copy
-
 #: 主题包里包含的全部字段与默认值。
 #:
 #: 这些字段**所有表面共用同一套语义**，所以新窗口不需要定义自己的键。
@@ -71,7 +69,3 @@ ACCENT_MODES = ("preset", "system", "custom")
 #: 全部字段名（顺序与 DEFAULT_PROFILE 一致）
 ALL_FIELDS = tuple(DEFAULT_PROFILE)
 
-
-def blank_profile():
-    """一份全新的默认主题包（深拷贝，调用方可安全修改）。"""
-    return copy.deepcopy(DEFAULT_PROFILE)

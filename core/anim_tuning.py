@@ -70,7 +70,6 @@ EASING = {
     "theme": QEasingCurve.InOutCubic,
 }
 
-
 def apply(anim, kind):
     """给一个 QPropertyAnimation 套上规范里的时长与曲线。
 
@@ -85,12 +84,7 @@ def apply(anim, kind):
         pass
     return anim
 
-
 def duration(kind, default=130):
     """取某类动画的时长。"""
     return DURATION.get(kind, default)
 
-
-def easing(kind):
-    """取某类动画的曲线。"""
-    return EASING.get(kind, QEasingCurve.OutQuint)

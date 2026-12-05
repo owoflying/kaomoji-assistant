@@ -41,7 +41,6 @@ _KEY_OF = {name: key for name, key, _, _ in ANIMATIONS}
 #: 进程级缓存的配置引用（由 install 注入；没有时按需读盘）
 _config = None
 
-
 def install(config):
     """注入当前配置 dict（宿主启动时调用一次）。
 
@@ -50,7 +49,6 @@ def install(config):
     """
     global _config
     _config = config
-
 
 def _current_config():
     """取配置：优先用注入的，否则读磁盘（独立窗口/早期初始化时）。"""
@@ -62,7 +60,6 @@ def _current_config():
         return load_config()
     except Exception:
         return {}
-
 
 def enabled(name, config=None):
     """某类动画是否启用。
@@ -79,12 +76,6 @@ def enabled(name, config=None):
         return bool(cfg.get(key, True))
     except Exception:
         return True
-
-
-def all_enabled(config=None):
-    """是否所有动画都开着（给"一键全开/全关"用）。"""
-    return all(enabled(n, config) for n, _, _, _ in ANIMATIONS)
-
 
 def set_all(config, value):
     """一次性开关所有动画（就地修改配置 dict）。"""

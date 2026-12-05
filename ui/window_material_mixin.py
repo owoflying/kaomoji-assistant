@@ -25,7 +25,6 @@
 """
 from PySide6.QtCore import QRect
 
-
 def load_surface_config(surface="dialog"):
     """给独立窗口取配置：优先读磁盘上的真实配置。
 
@@ -42,45 +41,6 @@ def load_surface_config(surface="dialog"):
         return migrate_legacy(cfg)
     except Exception:
         return {}
-
-
-def make_surface_composer(surface="dialog", config=None, theme_provider=None,
-                          widget=None):
-    """给任意独立窗口/对话框造一个 `MaterialComposer`。
-
-    :param surface: 窗口类别（"dialog" / "log" / "plugin" / "picker"）
-    :param config: 配置 dict；None 时从磁盘读
-    :param theme_provider: 无参可调用，返回 Theme；默认从主题包构建
-    :param widget: 目标控件（用于读取它自己的 _theme 属性）
-
-    ## 为什么需要这个函数
-
-    不是所有窗口都继承 `WindowMaterialMixin`（有些是 `QDialog`，
-    有自己的绘制逻辑）。这个helper 让它们也能一行拿到主题包解析后的
-    外观参数，不必新增任何配置键。
-    """
-    from ui.material_composer import MaterialComposer
-
-    cfg = config if config is not None else load_surface_config(surface)
-
-    if theme_provider is None:
-        def theme_provider():
-            # 控件自己的 _theme 优先（换肤时会被更新）
-            t = getattr(widget, "_theme", None) if widget is not None else None
-            if t is not None:
-                return t
-            try:
-                from ui.theme_manager import build_theme
-                from core.theme_profile import resolve
-
-                p = resolve(cfg, surface)
-                return build_theme({"theme_mode": p.get("theme_mode", "light"),
-                                    "theme_preset": p.get("theme_preset", "classic")})
-            except Exception:
-                return None
-
-    return MaterialComposer(cfg, theme_provider, surface=surface)
-
 
 def surface_theme(surface="dialog", config=None):
     """给对话框/独立窗口解析出它该用的主题。
@@ -116,7 +76,6 @@ def surface_theme(surface="dialog", config=None):
         from ui.win11_theme import Theme, resolve_theme_name
 
         return Theme(resolve_theme_name(mode)), p
-
 
 class WindowMaterialMixin:
     """给独立窗口提供背景材质绘制能力。"""

@@ -53,7 +53,6 @@ ITEM_MS = 200
 #: 每块的上浮距离（像素）
 RISE = 8
 
-
 def _find_content_layout(page):
     """找到页面里的内容布局，返回 (layout, container) 或 (None, None)。
 
@@ -104,7 +103,6 @@ def _find_content_layout(page):
         pass
     return None, None
 
-
 def _visible_children(layout):
     """取出布局里的直接子控件，按**垂直位置**从上到下排序。
 
@@ -128,7 +126,6 @@ def _visible_children(layout):
     except Exception:
         pass
     return items
-
 
 def reveal_page(page, *, delay=0, step=STEP_MS, item_ms=ITEM_MS,
                 rise=RISE, max_items=MAX_ITEMS):
@@ -207,10 +204,3 @@ def reveal_page(page, *, delay=0, step=STEP_MS, item_ms=ITEM_MS,
     QTimer.singleShot(int(delay + len(items) * step + item_ms + 300), _safety)
     return anims
 
-
-def reveal_widget_children(container, **kw):
-    """给任意容器（不是标准页面）做逐块浮现。
-
-    插件页、开发者页这类自己搭布局的界面可以直接用这个。
-    """
-    return reveal_page(container, **kw)

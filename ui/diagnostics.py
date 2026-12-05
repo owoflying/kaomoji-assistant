@@ -114,9 +114,37 @@ def write_diag():
             fp.write(text)
     except OSError:
         pass
-    # 控制台可能是 GBK 代码页，写不进去的字符降级处理，别让自检自己崩掉
+
+    # 回显到控制台（可能不存在）
+    #
+    # ## 为什么必须判 None
+    #
+    # `--windowed` 打包后**没有控制台**，`sys.stdout` / `sys.stderr`
+    # 在 PyInstaller 下就是 **None**，不是"有对象但写失败"。
+    # 原来的写法：
+    #
+    #     try:
+    #         sys.stdout.write(text)          # ← AttributeError
+    #     except UnicodeEncodeError:          # ← 捕不到
+    #         ...
+    #
+    # 结果：`--diag` 自检在**打包态下必然抛异常**，而它恰恰是用来
+    # 排查打包问题的工具——工具自己坏了，而且只在需要它的时候坏。
+    #
+    # 更隐蔽的是：diag.txt 其实已经写好了（上面那段），
+    # 所以用户看文件是成功的，只是控制台多一段 traceback。
+    # 排查时很容易以为"自检失败了"。
+    stream = sys.stdout
+    if stream is None:
+        return          # 无控制台：diag.txt 已写，到此为止
     try:
-        sys.stdout.write(text)
+        stream.write(text)
     except UnicodeEncodeError:
-        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
-        sys.stdout.write(text.encode(enc, "replace").decode(enc, "replace"))
+        enc = getattr(stream, "encoding", "utf-8") or "utf-8"
+        try:
+            stream.write(text.encode(enc, "replace").decode(enc, "replace"))
+        except Exception:
+            pass
+    except Exception:
+        # 管道断开 / 句柄失效等：自检不该因此失败
+        pass

@@ -39,6 +39,11 @@ ptrun*/
 build/
 dist/
 *.spec
+# 验证更新时产生的临时构建产物（tools/verify_update.py 用）
+_dist_v*/
+_work_v*/
+updverify_*/
+legacycheck_*/
 # 打包时自动生成的图标（build.py 每次构建都会重新生成）
 app.ico
 # 构建期由 build.py 写入的 commit 短哈希（供打包态版本号回退）

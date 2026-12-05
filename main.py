@@ -358,7 +358,14 @@ def _run_migrator_subprocess(argv):
         return 2
     script = os.path.join(migration.migrators_root(), module + ".py")
     if not os.path.isfile(script):
-        sys.stderr.write("migrator not found: %s\n" % script)
+        # ⚠ 不能直接 sys.stderr.write：`--windowed` 打包后 stderr 是 None，
+        # 这会 AttributeError，而它恰恰发生在"迁移器找不到"这种已经出错的情况下
+        # ——错误处理自己再崩一次，父进程只能看到"退出码 1、无输出"。
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write("migrator not found: %s\n" % script)
+            except Exception:
+                pass
         return 2
     import runpy
 

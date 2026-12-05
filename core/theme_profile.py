@@ -122,30 +122,34 @@ def normalize(profile):
 def migrate_legacy(cfg):
     """把旧版本散落的键并入 `theme_profile` / `surface_overrides`。
 
-    ## 迁移规则
+    .. deprecated:: 2026-12
+       这是 **schema 1 → 2 的迁移逻辑**，已由外部迁移器接管：
 
-    * `material_*` / `panel_alpha` / `theme_*` / `accent_*`  → 主配置
-    * `picker_*`                                            → picker 表面的覆盖层
-    * `material_image_opacity`                              → image_opacity
+           migrators/migrate_001_theme_profile.py
 
-    旧键**保留不删**（降级时还能读），但新代码只读主题包。
+       主线**不再调用本函数**。`get_profile()` 现在只做纯归一化，
+       假设数据已经是当前格式（启动早期由 `core/migration` 保证）。
+
+    ## 为什么还留着这个函数
+
+    两个用途，都不是"运行时兼容"：
+
+    1. **迁移器的一致性参照**：`tests/test_schema_migration.py` 会比对
+       "外部迁移器产出的结果"与"本函数的结果"是否一致，
+       保证迁移器没有走偏；
+    2. **降级兜底**：如果某个环节漏跑了迁移，调用方还能手工调用它
+       把数据救回来。
+
+    ## 与 normalize 的分工
+
+        migrate_legacy  把**旧结构**转成新结构（一次性，历史逻辑）
+        normalize       把**新结构**里的非法值修正（每次都跑，纯函数）
+
+    旧逻辑留在主线里，每加一个新格式就多一个分支，永远不会删。
+    所以从这一版起，结构迁移一律走 `migrators/`，本函数只增不改。
     """
     if not cfg:
         return cfg
-    # ⚠ 判断"是否需要迁移"不能只看键是否存在。
-    #
-    # 实测踩到：用户的 config.json 里 **`"theme_profile": null` 这个键
-    # 是存在的**（早期某次保存写进了空值），于是
-    # `"theme_profile" not in cfg` 为 False，迁移被整个跳过。
-    #
-    # 后果非常隐蔽：主题包始终是 None，但旧平铺键里有真实值，
-    # 于是各处 `prof.get(k) or cfg.get(k)` 的兜底各自为政，
-    # 用户看到的现象就是"每个选项都像生效了，但组合起来不对劲，
-    # 有的还不生效"——因为读取路径分裂成了两套。
-    #
-    # 现在把"空值"也算作未迁移。`normalize(None)` 得到默认值字典，
-    # 但那种"全默认"的主题包同样意味着没迁移过，所以统一按
-    # "不存在"处理。
     _existing = cfg.get("theme_profile")
     _needs_migrate = (
         "theme_profile" not in cfg
@@ -175,14 +179,6 @@ def migrate_legacy(cfg):
 
     if "surface_overrides" not in cfg:
         ovr = {}
-        # 候选条的旧 picker_* 键 → picker 覆盖层。
-        #
-        # ⚠ 只有"值确实偏离默认"才算用户配过。
-        #
-        # 旧版本里这些键**总是存在**（出厂默认就写了 False/55/100/0），
-        # 无脑迁移会给每个人凭空造一条 picker 覆盖层——用户什么都没改，
-        # 界面却显示候选条"独立配置"，而它实际和主配置一模一样。
-        picker = {}
         _old_defaults = {
             "picker_material_type": "none",
             "picker_material_strength": 55,
@@ -192,6 +188,7 @@ def migrate_legacy(cfg):
             "picker_crop_w": 0.0,
             "picker_crop_h": 0.0,
         }
+        picker = {}
         for old, new in (
                 ("picker_material_type", "material_type"),
                 ("picker_material_strength", "material_strength"),
@@ -202,10 +199,8 @@ def migrate_legacy(cfg):
                 ("picker_crop_h", "crop_h")):
             if old in cfg and cfg.get(old) != _old_defaults.get(old):
                 picker[new] = cfg[old]
-        # `picker_material_enabled` 同理：只有被设成 True 才说明配过。
         if cfg.get("picker_material_enabled"):
             picker["material_enabled"] = True
-        # `picker_use_own_image` 是显式开关，True 就说明用户确实单独配过。
         if cfg.get("picker_use_own_image") or picker:
             ovr["picker"] = picker
         cfg["surface_overrides"] = ovr
@@ -215,32 +210,96 @@ def migrate_legacy(cfg):
 def get_profile(cfg):
     """取主配置（已归一化），并把平铺键刷成同一份值。
 
-    ## 主题包是**唯一真相**
+    ## 这里**不再**做格式迁移
 
-    这里曾经有一段"旧键优先于主题包"的特殊规则，只对
-    `theme_mode` / `theme_preset` 生效——理由是外部代码可能直接写旧键。
+    上一版的实现是：
 
-    结果是**同一个配置包里两套规则并存**：这两个键按旧值读，其余
-    材质参数按新值读。用户看到的现象就是"每个选项都像生效了，
-    但组合起来不对劲，有的还不生效"。
+        migrate_legacy(cfg)                 # ← 旧结构 → 新结构（历史逻辑）
+        prof = normalize(cfg.get("theme_profile"))
+        sync_flat_keys(cfg)
 
-    现在去掉那段特例。统一规则：
+    第一行意味着**每次读取都跑一遍迁移逻辑**，于是：
 
-        1. `migrate_legacy()` 先把旧键并入主题包（只做一次，之后
-           主题包已存在就跳过）
-        2. 之后一律以主题包为准
-        3. **顺手把平铺键同步过去**——这样即便有漏网的旧读取点
-           直接读 `cfg["theme_mode"]`，拿到的也是同一份真相，
-           不会再出现"这一处 light、那一处 dark"
+        * 旧格式的处理代码永远留在主线里，每加一个新格式就多一个分支
+        * 迁移是破坏性写入，每次读取都有写盘失败的风险
+        * 幂等性写错一次，数据就会被反复改写
 
-    ⚠ 第 3 步是**有副作用的**（会写 cfg）。它改的只是派生值，
+    现在结构迁移由**外部迁移器**在启动早期一次性完成
+    （`migrators/` + `core/migration.py`），本函数只做两件事：
+
+        1. `normalize()`  把当前格式里的非法值修正（纯函数，每次都跑）
+        2. `sync_flat_keys()`  把平铺键刷成主题包的派生值
+
+    ## 前置条件（很重要）
+
+    调用本函数时，**数据必须已经是当前 schema**。
+    这个保证由启动流程提供：`main._run_migration_step()` 在任何
+    `load_config()` 之前跑完迁移。
+
+    如果某个调用点绕过了启动流程（比如工具脚本直接读一份老配置），
+    它拿到的是"没迁移过的结构"——表现是主题包为空、全部退回默认值。
+    这**不会崩溃**，但会看起来像"设置丢了"。工具脚本应当显式调用
+    `migrate_legacy()` 或 `core.migration.migrate()`。
+
+    ⚠ `sync_flat_keys` 是**有副作用的**（会写 cfg）。它改的只是派生值，
     不改变任何语义，但调用方如果传进来的是一份"只读视图"要自己注意。
     """
-    migrate_legacy(cfg)
+    _ensure_profile(cfg)
     prof = normalize(cfg.get("theme_profile"))
     cfg["theme_profile"] = prof
     sync_flat_keys(cfg)
     return prof
+
+
+def _ensure_profile(cfg):
+    """主题包缺失时，从平铺键补一份**最小可用的**结构。
+
+    ## 为什么不能直接删掉 migrate_legacy 就完事
+
+    启动流程保证了"读配置之前数据已迁移"。但有两个场景绕过了它：
+
+        1. **测试/工具脚本**自己拼一个 dict 直接调 `get_profile()`
+           （`tests/test_unified_window.py` 的 `_config()` 就是）；
+        2. 主程序极早期的弹窗（欢迎页、更新提示）在迁移完成前就要取主题。
+
+    实测后果不是崩溃，而是更糟的**静默错乱**：
+
+        输入 {'theme': 'dark'} → get_profile() 返回 theme_mode='light'
+        → 而且把 cfg['theme_mode'] 反向同步成 'light'
+
+    用户明明设了深色，界面却是浅色，配置还被改写了。
+
+    ## 与 migrate_legacy 的区别
+
+        migrate_legacy     完整的 schema 1 → 2 转换（含 picker 旧键、
+                           默认值判定等历史细节），只应由迁移器调用
+        _ensure_profile    只做"最小引导"：主题包不存在时，把**已经存在于
+                           平铺键上的当前值**搬进来，保证读到的不是默认值
+
+    刻意**不复制 picker 旧键**——那是真正的历史包袱，交给迁移器。
+    这样主线里只剩一张平铺键对照表，而不是 90 行带各种特判的迁移逻辑。
+
+    ## 为什么必须是全字段而不是只挑几个
+
+    `DEFAULT_CONFIG` 里 `theme_profile` 的默认值是 **None**。
+    也就是说**全新安装的第一次启动**，所有外观值都只在平铺键里。
+    只引导明暗/配色的话，新装用户调过的不透明度、材质参数
+    在第一次读的时候会全部显示成默认值——看起来像"设置没保存"。
+    """
+    existing = cfg.get("theme_profile")
+    if isinstance(existing, dict) and existing:
+        return          # 已有主题包，不动
+
+    seeded = {}
+    for field, flat in _FLAT_KEYS.items():
+        v = cfg.get(flat)
+        if v is not None:
+            seeded[field] = v
+    # 更老的 `theme` 键：仅在 theme_mode 缺失时用它
+    if "theme_mode" not in seeded and cfg.get("theme") is not None:
+        seeded["theme_mode"] = cfg.get("theme")
+    if seeded:
+        cfg["theme_profile"] = normalize(seeded)
 
 
 #: 主题包字段 → 平铺旧键。**单向派生表**，唯一来源就是这里。
@@ -343,7 +402,6 @@ def get_overrides(cfg):
     过滤掉，`has_override()` 就会认为"没开独立"，于是开关自己弹回去、
     改动写不进去——正是"候选条改了不刷新"的成因。
     """
-    migrate_legacy(cfg)
     raw = cfg.get("surface_overrides") or {}
     out = {}
     for k, v in raw.items():
@@ -390,7 +448,6 @@ def has_override(cfg, surface):
     实测症状：给候选条开独立后改主题，下拉框看着变了，
     候选条却永远不刷新（因为 `_push` 一次都没执行）。
     """
-    migrate_legacy(cfg)
     raw = cfg.get("surface_overrides") or {}
     return isinstance(raw.get(surface), dict)
 
@@ -405,7 +462,6 @@ def set_override(cfg, surface, patch):
 
     想彻底取消独立配置请用 `clear_override()`。
     """
-    migrate_legacy(cfg)
     ovr = cfg.setdefault("surface_overrides", {})
     cleaned = _filter_by_capability(surface, patch or {})
     ovr.setdefault(surface, {}).update(cleaned)
@@ -414,7 +470,6 @@ def set_override(cfg, surface, patch):
 
 def clear_override(cfg, surface):
     """恢复某个表面为"沿用主配置"。"""
-    migrate_legacy(cfg)
     (cfg.get("surface_overrides") or {}).pop(surface, None)
     return cfg
 

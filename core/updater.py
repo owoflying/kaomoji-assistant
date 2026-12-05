@@ -36,7 +36,7 @@ import time
 
 from PySide6.QtCore import QObject, Signal
 
-from core import github_release, runtime, updater_install
+from core import github_release, handoff, runtime, updater_install
 from core.version import (
     get_build_version, is_newer_version, normalize_tag,
 )
@@ -232,21 +232,29 @@ class AutoUpdater(QObject):
         return self._prepare_and_launch(log, relaunch_note=True)
 
     def _prepare_and_launch(self, log=None, relaunch_note=False):
-        """解压 → 启动安装脚本。**任何一步失败都要完整回退。**
+        """解压 → 写交接 → 启动安装脚本。**任何一步失败都要完整回退。**
 
         ## 回退要回退什么
 
-        这个方法会改动两处外部状态，失败时都必须还原：
+        这个方法会改动三处外部状态，失败时都必须还原：
 
           1. **暂存目录**：`prepare()` 解压出来的临时文件。
              不清理会一直堆在 %TEMP%，时间长了很占空间。
           2. **pending 标记**：`write_pending()` 写的"正在更新到 X"。
              留着它，下次启动会误判为"上次更新失败"，
              而且 `check_pending_result` 会反复提示。
+          3. **交接文件**：`handoff.write()` 写的"这次更新该怎么接"。
+             留着它，新程序会以为自己是更新拉起来的（其实更新没发生）。
 
         早期版本只清了 pending、没清暂存目录，而且 `launch_installer`
         失败时连 pending 都可能没清干净（异常路径不完整）。
         现在用 `finally` 统一兜底。
+
+        ## 交接文件里为什么要有 needs_migration
+
+        老程序**知道**自己的数据格式版本，新程序只能看到"交接文件写了什么"。
+        所以由老程序算出"这次更新需不需要跑迁移"并写进去，
+        新程序照做即可，不需要自己去猜——猜错的后果是用旧格式读新数据。
         """
         if not self.package_path or not os.path.isfile(self.package_path):
             self._fail("更新包不存在或已被删除", log)
@@ -256,9 +264,15 @@ class AutoUpdater(QObject):
         launched = False
         try:
             updater_install.write_pending(self.new_version)
+            self._write_handoff(log)
             staging, _exe = updater_install.prepare(self.package_path, log)
+            # 解压成功 → 进入"正在替换文件"阶段。
+            # 新程序看到这个阶段就知道：文件可能已经换过一半了。
+            handoff.update_phase(handoff.PHASE_REPLACING)
             updater_install.launch_installer(staging, log)
             launched = True
+            # 脚本已拉起：标成 LAUNCHED，表示"新程序随时可能来认领"
+            handoff.update_phase(handoff.PHASE_LAUNCHED)
         except Exception as e:
             self._fail("安装失败：%s" % e, log, exc=e)
             return False
@@ -275,6 +289,10 @@ class AutoUpdater(QObject):
                     updater_install.clear_pending()
                 except Exception:
                     pass
+                try:
+                    handoff.clear()
+                except Exception:
+                    pass
                 if log is not None:
                     try:
                         log("info", "update", "已回退：清理暂存文件与更新标记")
@@ -286,6 +304,71 @@ class AutoUpdater(QObject):
 
         self.installing.emit(self.new_version)
         return True
+
+    def _write_handoff(self, log=None):
+        """把"这次更新该怎么接"写进交接文件。
+
+        ## 为什么在**解压之前**就写
+
+        `prepare()` 会解压几百个文件，中途失败/断电的概率不为零。
+        如果等解压完才写交接，那种情况下交接文件根本不存在，
+        新程序起来时完全不知道发生了什么（甚至连"有过一次更新"都不知道）。
+
+        提前写 = 先声明意图。后续每进一步只更新 `phase`，
+        任何阶段崩溃都能从交接文件里看出停在哪。
+        """
+        from_schema = None
+        try:
+            from core import migration, runtime
+            from core import schema_version as SV
+
+            from_schema = migration.detect_schema(runtime.app_data_dir())
+            needs = False
+            try:
+                needs = from_schema < SV.CURRENT_SCHEMA
+            except Exception:
+                needs = False
+        except Exception:
+            SV = None
+            needs = False
+
+        # 更新包里携带的"目标 schema"：由 build.py 烘焙进版本信息。
+        #
+        # 拿不到时（旧包、开发构建）退回当前程序的 schema——
+        # 这是合理的默认值：老程序的 schema 就是它自己认识的版本。
+        to_schema = None
+        try:
+            from core import build_meta
+
+            to_schema = build_meta.get_schema()
+        except Exception:
+            to_schema = None
+        if to_schema is None:
+            try:
+                from core import schema_version as _SV
+
+                to_schema = _SV.CURRENT_SCHEMA
+            except Exception:
+                to_schema = from_schema
+
+        ok = handoff.write(
+            from_version=self._current_version(),
+            to_version=self.new_version,
+            from_schema=from_schema,
+            to_schema=to_schema,
+            needs_migration=bool(needs),
+            phase=handoff.PHASE_PREPARED,
+        )
+        if log is not None:
+            try:
+                log("info", "update",
+                    "已写交接文件：%s → %s，数据格式 %s → %s，%s"
+                    % (self._current_version(), self.new_version,
+                       from_schema, to_schema,
+                       "需要迁移" if needs else "无需迁移"))
+            except Exception:
+                pass
+        return ok
 
     def _fail(self, message, log=None, exc=None):
         """统一失败处理：记日志 + 发信号。"""

@@ -38,7 +38,7 @@
 
 ```
 kaomoji-assistant/
-├── main.py                    # 入口薄壳（214 行）
+├── main.py                    # 入口薄壳（374 行，含数据迁移与迁移器分发）
 ├── app_runtime.py             # ★ 装配层 AppRuntime：唯一中枢（2446 行）
 ├── config.json                # 运行时本地配置（不入 git）
 ├── build.py / build.bat       # PyInstaller 打包脚本（onedir + 版本烘焙）
@@ -80,7 +80,7 @@ kaomoji-assistant/
 │   ├── unified_window.py      #   ★ 统一主面板组装层（1491 行）
 │   ├── picker_window.py       #   ★ 悬浮候选条（1024 行）
 │   ├── plugin_ui_hooks.py     #   ★ ui_hooks 协议的真实实现（build_ui_hooks）
-│   ├── win11_theme.py         #   ★ 主题令牌 + 全局 QSS（987 行）
+│   ├── win11_theme.py         #   ★ 主题令牌 + 全局 QSS（882 行）
 │   ├── win_style.py           #   DWM 背景模糊 / 深色标题栏
 │   ├── frameless_panel.py     #   无边框窗口共用笔法（阴影+基底+渐变+描边）
 │   ├── animated_stack.py      #   页面切换动画栈（只做位移，不做透明度）
@@ -548,7 +548,7 @@ build.py
 
 | 维度 | 体现 |
 |------|------|
-| **入口极薄** | `main.py` 214 行只做装配交接（含 `--diag` / `--selftest-update` 两个自检入口）；曾有 429 行 `main()` 装 40+ 个闭包与局部变量（漏写一个 `global` 就让后续初始化整段被跳过），重构为 `AppRuntime` 类后每个环节单独可测 |
+| **入口极薄** | `main.py` 374 行只做装配交接（含迁移入口）（含 `--diag` / `--selftest-update` 两个自检入口）；曾有 429 行 `main()` 装 40+ 个闭包与局部变量（漏写一个 `global` 就让后续初始化整段被跳过），重构为 `AppRuntime` 类后每个环节单独可测 |
 | **单向数据流** | 配置只有 `apply_settings` 一个落盘口，注入只有 `on_selected` 一个出口，版本只有 `get_app_version` 一个来源 |
 | **平台层收敛** | 所有 ctypes/COM 集中在 `win_utils` / `uia_text` / `uia_elevation` 三个文件，上层写的是普通函数调用 |
 | **页面横向解耦** | 7 个业务页互不 import，只经信号；主题广播用 `hasattr` 遍历而非硬编码列表 |
@@ -590,7 +590,7 @@ build.py
 
 ```
 1. README.md                    看它到底做什么
-2. main.py（214 行）             看入口多薄，含两个自检模式
+2. main.py（374 行）             看入口多薄，含自检模式与迁移入口
 3. app_runtime.py 的 _build()    看装配顺序，这是全项目的骨架
 4. app_runtime.on_selected()    看注入出口的 7 个步骤
 5. core/emotion_monitor.py      看"打字→命中"的完整链路与三重保险

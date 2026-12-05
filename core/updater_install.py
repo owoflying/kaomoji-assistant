@@ -547,21 +547,86 @@ def prepare(install_zip, log=None):
     return staging, expect
 
 
+#: 新包内携带"安装器脚本"的相对路径（相对包内顶层目录）。
+#:
+#: ## 为什么要让**新包**决定怎么装自己
+#:
+#: 原来替换逻辑写死在**正在运行的老程序**里（`build_script()`）。
+#: 这让"更新系统本身大改"变得不可能：
+#:
+#:     v1.0 的替换脚本只会做「改名 .old → 解压 → 启动」
+#:     v2.0 想把安装目录结构从 `App/` 改成 `App/bin/`
+#:     → 老程序的脚本不认识新结构，按老规则复制 → 装出来的东西是坏的
+#:
+#: 而且这种失败**只在跨版本时发生**，开发机本地永远测不到。
+#:
+#: 解法：新包里带一份 `_installer.bat`。更新时优先用它，
+#: 只有包里没有时才退回老程序内置的 `build_script()`。
+#: 这样替换逻辑跟着包走，老程序只负责"把新包解开、执行包里的脚本"。
+#:
+#: ⚠ 安全边界：这个脚本来自下载的包，执行它等于执行任意代码。
+#:   这一点**不新增攻击面**——包里本来就有一个会被运行的 exe，
+#:   而且下载前后都有 SHA-256 校验。真正需要提醒用户的是
+#:   "只从可信来源更新"，这一点已经写在欢迎页的风险说明里。
+PACKAGED_INSTALLER = "_installer.bat"
+
+
+def find_packaged_installer(staging_dir):
+    """在解压好的新包里找它自带的安装器脚本。
+
+    :return: 绝对路径或 None
+
+    ## 为什么在解压后、启动前找
+
+    解压是安全的（只写暂存目录），此时能完整看到包的内容。
+    找到就用，找不到就退回内置脚本——两条路都走得通，
+    所以老包（没有这个文件）依然能升级。
+    """
+    if not staging_dir or not os.path.isdir(staging_dir):
+        return None
+    p = os.path.join(staging_dir, PACKAGED_INSTALLER)
+    if os.path.isfile(p):
+        return p
+    return None
+
+
 def launch_installer(staging_dir, log=None):
     """写脚本并以**独立进程**启动它；调用方随后应立即退出主程序。
 
     返回脚本路径。启动失败抛 InstallError。
+
+    ## 优先使用包内自带的安装器
+
+    新包如果带了 `_installer.bat`，就用它（见 `PACKAGED_INSTALLER` 的说明）。
+    这让"更新器自身大改"成为可能：新版本可以定义全新的替换逻辑，
+    老程序只需照着执行。
+
+    包内脚本的两个环境变量由我们注入，保证它不需要猜路径：
+
+        KAOMOJI_INSTALL_DIR   安装目录
+        KAOMOJI_STAGING_DIR   解压好的新版本目录
+        KAOMOJI_EXE_NAME      exe 文件名
     """
     d = install_dir()
     if not d or not staging_dir:
         raise InstallError("缺少安装目录或暂存目录")
 
-    script = build_script(d, exe_name(), staging_dir)
-    # 脚本必须放在**安装目录之外**：否则它自己也会在替换中被删掉
-    script_dir = tempfile.mkdtemp(prefix="kaomoji_upd_")
-    script_path = os.path.join(script_dir, SCRIPT_NAME)
-    with open(script_path, "w", encoding="utf-8", newline="\r\n") as f:
-        f.write(script)
+    packaged = find_packaged_installer(staging_dir)
+    if packaged:
+        script_path = packaged
+        script_dir = staging_dir
+        if log is not None:
+            try:
+                log("info", "update", "使用新包自带的安装器：%s" % packaged)
+            except Exception:
+                pass
+    else:
+        script = build_script(d, exe_name(), staging_dir)
+        # 脚本必须放在**安装目录之外**：否则它自己也会在替换中被删掉
+        script_dir = tempfile.mkdtemp(prefix="kaomoji_upd_")
+        script_path = os.path.join(script_dir, SCRIPT_NAME)
+        with open(script_path, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write(script)
 
     try:
         # ⚠ **只用 CREATE_NO_WINDOW，不要 OR 上 DETACHED_PROCESS。**
@@ -594,6 +659,13 @@ def launch_installer(staging_dir, log=None):
             cwd=script_dir,
             creationflags=flags,
             close_fds=True,
+            # 包内安装器需要的上下文。必须用**环境变量**而不是命令行参数：
+            # 老包（没有 _installer.bat）走内置脚本，多传参数会被忽略；
+            # 而新包的脚本读环境变量，不关心是谁启动的、怎么启动的。
+            env=dict(os.environ,
+                     KAOMOJI_INSTALL_DIR=d,
+                     KAOMOJI_STAGING_DIR=staging_dir,
+                     KAOMOJI_EXE_NAME=exe_name() or ""),
             # 不继承任何句柄：确保脚本与主程序完全脱钩，
             # 主程序退出后脚本还能继续跑
             stdin=subprocess.DEVNULL,

@@ -35,7 +35,7 @@
 ## 3. 分层
 
 ```
-main.py            入口薄壳（214 行）：装日志钩子 → QApplication → AppRuntime
+main.py            入口薄壳（374 行）：装日志钩子 → QApplication → 数据迁移 → AppRuntime
       │
 app_runtime.py     ★ 装配层：组件创建、信号接线、配置应用、注入编排、托盘
       │

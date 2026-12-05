@@ -77,6 +77,15 @@ FORBIDDEN_DATA = [
 ]
 
 FONT = os.path.join(HERE, "ui", "fonts", "FluentSystemIcons-Regular.ttf")
+#: 数据迁移器目录（旧格式升级脚本，随包分发但不被 import）
+MIGRATORS = os.path.join(HERE, "migrators")
+#: 数据 schema 版本标记文件：打包时生成，写在临时目录再随包带上。
+#:
+#: 为什么需要这个文件而不是只靠 `_build_version.BUILD_SCHEMA`：
+#: 老程序读**新包**的 schema 时，它读不到包里那个 Python 模块
+#: （那是打进去的字节码，不在源码树里）。放一个纯文本文件在
+#: 包内 `data/` 下，老程序解压暂存目录后就能直接读。
+SCHEMA_MARKER = os.path.join(HERE, "build", "data_schema.txt")
 # 应用图标：与系统托盘同款（白底圆角 + 颜文字），构建时自动生成 .ico
 ICO = os.path.join(HERE, "app.ico")
 
@@ -150,6 +159,18 @@ ARGS = [
     # 注意：--add-data 的目标必须是“目录”，文件名由源自动带入；
     # 若写成 ".../ui/fonts/FluentSystemIcons-Regular.ttf" 会建出同名子目录导致嵌套一层！
     "--add-data", "%s%sui/fonts" % (FONT, os.pathsep),
+    # ---- 数据迁移器 ----
+    #
+    # `migrators/` 下是"把旧格式数据升到当前格式"的独立脚本。
+    # 它们**不 import 进主程序**，只在需要时以子进程调用
+    # （见 core/migration.py 的说明）。
+    #
+    # ⚠ 必须随包分发，且目标目录名要与
+    #   core.migration.MIGRATORS_DIR 一致——否则升级时才报
+    #   "缺少迁移脚本"，而那时用户的旧数据已经读不出来了。
+    "--add-data", "%s%smigrators" % (MIGRATORS, os.pathsep),
+    # ---- 数据 schema 版本（供更新交接判断是否需要迁移）----
+    "--add-data", "%s%sdata" % (SCHEMA_MARKER, os.pathsep),
     # 确保 Windows 平台后端被打包（否则运行到全局键盘监听时报 ImportError）
     "--hidden-import", "pynput.keyboard._win32",
     "--hidden-import", "pynput.mouse._win32",
@@ -162,12 +183,118 @@ ARGS = [
 ]
 
 
+def assert_migrators_present():
+    """确认迁移器目录存在，且链上每一步都有对应脚本。
+
+    ## 为什么构建期就校验
+
+    迁移器缺失的后果是**灾难性的**：老用户升级后，程序发现数据是旧格式，
+    却找不到能转换它的脚本，于是拒绝启动——用户从"能用"变成"打不开"。
+
+    而且这个错误只在"真的有人从旧版本升级"时才暴露，本地开发永远测不到。
+    """
+    if not os.path.isdir(MIGRATORS):
+        raise SystemExit(
+            "缺少 migrators/ 目录。\n"
+            "数据迁移器必须随包分发，否则旧版本用户升级时会打不开程序。")
+
+    try:
+        import sys as _sys
+        if HERE not in _sys.path:
+            _sys.path.insert(0, HERE)
+        from core import schema_version as SV
+    except Exception as e:
+        raise SystemExit("无法读取迁移步骤表（core/schema_version）：%r" % (e,))
+
+    missing = []
+    for frm, to, module, desc in SV.MIGRATION_STEPS:
+        p = os.path.join(MIGRATORS, module + ".py")
+        if not os.path.isfile(p):
+            missing.append("v%d→v%d：%s.py（%s）" % (frm, to, module, desc))
+    if missing:
+        raise SystemExit(
+            "迁移链上有步骤缺少脚本：\n  " + "\n  ".join(missing)
+            + "\n\n缺任何一步，跳版本升级都会失败。")
+
+
+def write_schema_marker():
+    """生成包内 `data/data_schema.txt`（老程序读新包的 schema 时用）。
+
+    ## 为什么还要一个纯文本文件
+
+    老程序用 `--run-migrator` 读不到**包里那个 exe** 的
+    `_build_version.BUILD_SCHEMA`（那是打进去的字节码）。
+    但它解压暂存目录后可以直接读这个文本文件，从而知道
+    "这个包里期望的数据格式是哪一代"，写进交接文件给新程序看。
+    """
+    try:
+        import sys as _sys
+        if HERE not in _sys.path:
+            _sys.path.insert(0, HERE)
+        from core.schema_version import CURRENT_SCHEMA
+    except Exception:
+        CURRENT_SCHEMA = 0
+    os.makedirs(os.path.dirname(SCHEMA_MARKER), exist_ok=True)
+    with open(SCHEMA_MARKER, "w", encoding="utf-8") as f:
+        f.write(str(int(CURRENT_SCHEMA)))
+    print("[build] 写入数据格式标记 data_schema.txt = %d" % CURRENT_SCHEMA)
+    return SCHEMA_MARKER
+
+
+def stage_packaged_installer():
+    """构建后把包内安装器放到产物根目录。
+
+    ## 为什么放在 onedir 的**根**（exe 旁边）而不是 _internal 里
+
+    `launch_installer` 是在**解压好的暂存目录**里找这个文件，
+    而暂存目录的根就是 onedir 产物目录的根（exe 与 _internal 同级）。
+    放对了位置，老程序一解压就能看到它。
+
+    ## 为什么需要它
+
+    替换逻辑原本由老程序现场生成，等于冻结在用户当前版本里。
+    带上这个文件后，新包可以定义自己的替换方式——这是"更新器自身大改"
+    能成立的前提。详见 core/updater_install.PACKAGED_INSTALLER。
+    """
+    src = os.path.join(HERE, "installer", "_installer.bat")
+    if not os.path.isfile(src):
+        print("[build] 警告：缺少 installer/_installer.bat，"
+              "本次产物将使用老程序内置的替换脚本")
+        return None
+    dist_dir = os.path.join(HERE, "dist", _APP_NAME)
+    if not os.path.isdir(dist_dir):
+        print("[build] 未找到产物目录，跳过安装器复制")
+        return None
+    dst = os.path.join(dist_dir, "_installer.bat")
+    try:
+        with open(src, "rb") as f:
+            data = f.read()
+        # 批处理必须是 CRLF，否则 cmd.exe 解析会出怪问题
+        data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        with open(dst, "wb") as f:
+            f.write(data)
+        print("[build] 已放入包内安装器：%s" % dst)
+        return dst
+    except Exception as e:
+        print("[build] 复制安装器失败：%s" % e)
+        return None
+
+
 def write_build_version(version="", notes=""):
     """构建前把版本信息写入 core/_build_version.py，供打包态（无 git）回退显示。
 
     version: 人工版本标签（如 v1.2）；空串表示开发构建（关于页仅显示 commit 短哈希）。
     notes:   更新说明（changelog），将显示在首次启动的「欢迎更新」弹窗。
     该文件由本脚本自动生成，已加入 .gitignore，请勿手改。
+
+    ## 为什么要烘焙 BUILD_SCHEMA
+
+    更新流程需要知道"**包里这个程序**期望什么数据格式"，而不是
+    "正在跑的老程序期望什么"。老程序写交接文件时要用到这个值，
+    它只能从包里读——所以打包时就把它写进去。
+
+    数据格式版本来自 `core/schema_version.CURRENT_SCHEMA`，随代码结构变化，
+    不需要人手填。
     """
     try:
         out = subprocess.run(
@@ -179,6 +306,17 @@ def write_build_version(version="", notes=""):
         commit = ""
     if not commit:
         commit = "unknown"
+
+    # 数据 schema 版本（从代码里读，别手写）
+    try:
+        import sys as _sys
+        if HERE not in _sys.path:
+            _sys.path.insert(0, HERE)
+        from core.schema_version import CURRENT_SCHEMA as _SCHEMA
+    except Exception as e:
+        print("[build] 警告：读不到 CURRENT_SCHEMA（%r），烘焙为 0" % (e,))
+        _SCHEMA = 0
+
     path = os.path.join(HERE, "core", "_build_version.py")
     with open(path, "w", encoding="utf-8") as f:
         f.write('# 由 build.py 自动生成，请勿手改；记录构建所用版本信息。\n')
@@ -186,8 +324,10 @@ def write_build_version(version="", notes=""):
         f.write('BUILD_VERSION = "%s"\n' % (version or ""))
         # 用 repr 安全转义多行/引号，确保生成的是合法 Python 字符串字面量
         f.write('BUILD_NOTES = %s\n' % repr(notes or ""))
-    print("[build] 写入构建版本 commit=%s version=%s -> %s"
-          % (commit, version or "(dev)", path))
+        f.write('# 这次构建期望的数据 schema 版本（供更新交接判断是否需要迁移）\n')
+        f.write('BUILD_SCHEMA = %d\n' % int(_SCHEMA))
+    print("[build] 写入构建版本 commit=%s version=%s schema=%s -> %s"
+          % (commit, version or "(dev)", _SCHEMA, path))
 
 
 def _cleanup_build_version():
@@ -260,9 +400,13 @@ def _make_release_zip(version):
 
 
 def _build_with(version, notes):
-    """执行实际构建：生成 ico、烘焙版本信息、调用 PyInstaller、打发布包。"""
+    """执行实际构建：校验 → 生成 ico/schema 标记 → 烘焙版本 → PyInstaller → 打包。"""
     # 先拦发布事故：用户数据绝不能进包
     assert_no_user_data()
+    # 迁移器必须在包内，否则旧用户升级后打不开
+    assert_migrators_present()
+    # 生成包内 schema 标记（供更新交接判断是否需要迁移）
+    write_schema_marker()
     # 构建前先生成与托盘同款的 ico 图标
     save_ico(ICO)
     # 烘焙版本信息，供关于页与更新弹窗使用
@@ -274,6 +418,12 @@ def _build_with(version, notes):
         # 否则源码态程序会误读它而导致版本号被覆盖。
         _cleanup_build_version()
     if code == 0:
+        # 打包成功 → 把包内安装器放到产物根（必须在**打 zip 之前**，
+        # 否则发布包里就没有它，更新逻辑又退回老程序内置脚本）
+        try:
+            stage_packaged_installer()
+        except Exception as e:
+            print("[build] 放入包内安装器失败：%s" % e)
         # 打包成功才生成可自动更新的发布包
         try:
             _make_release_zip(version)

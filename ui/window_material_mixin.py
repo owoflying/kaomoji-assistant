@@ -31,14 +31,18 @@ def load_surface_config(surface="dialog"):
     对话框可能是被直接 new 出来的（测试 / 插件 / 更新检查），拿不到
     宿主的 config。这时从磁盘读一份——主题包本来就持久化在
     config.json 里，所以独立窗口也能"自动沿用主配置"。
+
+    ⚠ 这里**不做结构迁移**。磁盘上的配置在启动早期已由
+    `core.migration` 升到当前格式；独立窗口只是读者。
+
+    唯一的例外是"主程序还没启动完就被拉起来"（极早期弹窗），
+    那种情况下主题包可能是空的——`get_profile()` 的归一化会给出
+    一份全默认值，界面显示默认外观而不是崩溃。这是可接受的降级。
     """
     try:
         from core.config_store import load_config
 
-        cfg = load_config()
-        from core.theme_profile import migrate_legacy
-
-        return migrate_legacy(cfg)
+        return load_config()
     except Exception:
         return {}
 

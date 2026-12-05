@@ -25,6 +25,12 @@ from core.applog import append_log, install_excepthook, install_qt_log_filter
 
 
 def main():
+    # ⚠ 迁移器分发必须**最先**处理：它由 core/migration 以子进程方式拉起，
+    # 此刻不该建 Qt 应用、不该抢单实例锁、不该写日志——它只是替父进程
+    # 跑一段数据转换脚本，然后立即退出。
+    if len(sys.argv) > 1 and sys.argv[1] == "--run-migrator":
+        sys.exit(_run_migrator_subprocess(sys.argv))
+
     install_qt_log_filter()
     install_excepthook()
 
@@ -107,6 +113,19 @@ def main():
     if "--elevated-by-app" in sys.argv:
         elevate.mark_guarded()
         append_log("info", "app", "本次为提权启动（由程序自身申请管理员权限）")
+
+    # ---- 数据格式迁移（必须在**任何**数据读取之前）----
+    #
+    # 老版本的数据可能还是 schema 1。本程序只认识当前格式，
+    # 所以要在 load_config() 之前把数据迁过来，之后所有代码都按新格式写。
+    #
+    # 迁移器是外部脚本（migrators/），以子进程调用——理由见 core/migration.py。
+    # 整个过程是"检测 → 需要才跑 → 有备份 → 失败还原"，
+    # 正常用户（已是最新格式）只会多读一个小文件。
+    if not _run_migration_step():
+        # 迁移失败且无法自动处理：不继续启动，否则会用错误格式读数据、
+        # 把用户的配置写成半新半旧的怪东西。
+        return
 
     from app_runtime import AppRuntime
     from core.config_store import load_config
@@ -208,6 +227,147 @@ def _selftest_update(app):
         w()
         w("[ERROR]")
         w(traceback.format_exc())
+
+
+def _run_migration_step():
+    """启动期的数据格式迁移 + 更新交接认领。返回 False 表示"不该继续启动"。
+
+    ## 执行顺序
+
+        1. 认领交接（`handoff.adopt`）——搞清楚"我是不是被更新拉起来的新程序"
+        2. 数据迁移（`migration.migrate`）——把数据升到当前格式
+        3. 完成交接（`handoff.finish`）——告诉后面的自己"这次更新走完了"
+
+    第 1 步放在迁移之前：更新流程会在交接文件里写明
+    `needs_migration`，那是**老程序知道、新程序不知道**的信息，
+    对判断"该不该跑迁移"比单纯比较 schema 数字更准。
+
+    ## 为什么放在 QApplication 之后、AppRuntime 之前
+
+    * 之前：`ensure_icon_font()` 等初始化还没碰用户数据，安全；
+    * 之后：`AppRuntime` 一构造就会 `load_config()`，那时数据必须是新格式。
+
+    窗口程序看不到控制台，所以失败信息要**同时**写日志和弹窗——
+    用户只看到"程序没启动"，会以为坏了。
+
+    ## 什么情况会返回 False
+
+        1. 迁移执行失败且已回滚（数据是好的，但格式还是旧的）；
+        2. 数据比程序新（用户装回了旧版）——硬跑会把新结构降级；
+        3. 数据过旧 / 缺少迁移脚本（程序打包有问题）。
+
+    全新安装、已是最新格式、迁移成功，都返回 True。
+    """
+    # ---- 1. 更新交接 ----
+    adoption = {}
+    try:
+        from core import handoff, version
+
+        adoption = handoff.adopt(
+            current_version=version.get_build_version() or "",
+            current_schema=None)
+        if adoption.get("is_adoption"):
+            append_log("info", "update", "更新交接：%s" % adoption.get("note", ""))
+            if adoption.get("stale"):
+                append_log("warn", "update",
+                           "这次更新的交接已经过期，可能没有完整走完")
+    except Exception as e:
+        append_log("warn", "update", "交接检查失败（忽略）：%r" % (e,))
+
+    # ---- 2. 数据迁移 ----
+    try:
+        from core import migration, runtime
+
+        data_dir = runtime.app_data_dir()
+        result = migration.migrate(data_dir, log=append_log)
+    except Exception as e:
+        # 迁移机制本身出错时不阻断启动：数据还是原样，
+        # 后续读取会走各自的容错路径。但一定要留下痕迹。
+        append_log("error", "migrate", "迁移流程异常（已跳过）：%r" % (e,))
+        return True
+
+    if not result.get("ok"):
+        msg = result.get("message") or "未知原因"
+        append_log("error", "migrate", "数据迁移失败：%s" % msg)
+        _show_migration_error(msg)
+        try:
+            from core import handoff
+
+            handoff.update_phase(handoff.PHASE_FAILED, reason=msg)
+        except Exception:
+            pass
+        return False
+
+    if result.get("ran"):
+        append_log("info", "migrate", result.get("message", ""))
+
+    # ---- 3. 完成交接 ----
+    if adoption.get("is_adoption"):
+        try:
+            from core import handoff
+
+            handoff.finish(result.get("message") or "")
+        except Exception:
+            pass
+    return True
+
+
+def _show_migration_error(message):
+    """迁移失败时弹一个说明框（窗口程序没有控制台）。"""
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        if QApplication.instance() is None:
+            return
+        box = QMessageBox()
+        box.setWindowTitle("无法启动")
+        box.setIcon(QMessageBox.Critical)
+        box.setText("数据格式升级失败，程序没有继续启动。")
+        box.setInformativeText(message)
+        box.setDetailedText(
+            "你的原始数据没有被破坏。\n"
+            "迁移前的快照保存在数据目录的 backup-before-migrate-* 里。\n\n"
+            "如果反复失败，可以：\n"
+            "  1. 看「关于 → 查看日志」里的 migrate 条目；\n"
+            "  2. 用备份恢复数据；\n"
+            "  3. 反馈这个问题。")
+        box.exec()
+    except Exception:
+        pass
+
+
+def _run_migrator_subprocess(argv):
+    """打包态下把 `--run-migrator <模块> <数据目录>` 转交给迁移器。
+
+    ## 为什么打包态要绕这一圈
+
+    源码态可以直接 `python migrators/xxx.py`。但打包成 exe 后，
+    `sys.executable` 指向的是**本程序自己**，不是 python 解释器——
+    直接传脚本路径它会把脚本当成"要打开的文档"而失败。
+
+    所以改用一个显式参数：exe 启动 → main() 发现 `--run-migrator`
+    → 把 argv 前面补上脚本路径 → 用 runpy 执行该脚本。
+    对迁移器来说，`sys.argv` 的形状与源码态完全一致。
+    """
+    if len(argv) < 4:
+        return 2
+    module, data_dir = argv[2], argv[3]
+    try:
+        from core import migration
+    except Exception:
+        return 2
+    script = os.path.join(migration.migrators_root(), module + ".py")
+    if not os.path.isfile(script):
+        sys.stderr.write("migrator not found: %s\n" % script)
+        return 2
+    import runpy
+
+    sys.argv = [script, data_dir]
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit as e:
+        return int(e.code or 0)
+    return 0
 
 
 if __name__ == "__main__":

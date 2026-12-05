@@ -144,11 +144,19 @@ def read(cfg):
     cfg = cfg or {}
 
     # ---- 主题包 ----
+    #
+    # ⚠ 这里**不再调 migrate_legacy()**。
+    #
+    # 结构迁移已由启动早期的 `core.migration` 完成（见 migrators/）。
+    # 读的时候顺手迁移是旧做法，代价是旧格式处理代码永远留在主线里。
+    #
+    # 下面的 `or cfg.get(...)` 兜底不是"兼容旧格式"，而是**防御空主题包**：
+    # 万一迁移没跑（工具脚本直接读配置），主题包会是空的，
+    # 此时退回平铺键至少能显示出一个合理值，而不是全默认。
     prof = {}
     try:
-        from core.theme_profile import get_profile, migrate_legacy
+        from core.theme_profile import get_profile
 
-        migrate_legacy(cfg)
         prof = get_profile(cfg)
     except Exception:
         prof = {}

@@ -13,7 +13,7 @@
 实测卡 200ms+。但欢迎界面只有几块小容器，离屏成本可忽略，
 用它比自绘简单，也完全不影响布局。
 """
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QTimer
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation
 from PySide6.QtWidgets import QGraphicsOpacityEffect
 
 
@@ -25,7 +25,24 @@ def stagger_reveal(widgets, *, delay_step=70, duration=320, start_delay=0):
     :param duration: 单块动画时长（ms）
     :param start_delay: 整体延迟（ms）
     :return: 动画对象列表 —— 调用方要 hold 住，否则可能被 GC 掉导致动画中断
+
+    ## ⚠ 延迟启动期间目标可能被销毁
+
+    原来写的是 `QTimer.singleShot(delay, anim.start)`：只 hold 住动画，
+    而动画要驱动的 effect 归控件所有。窗口在这几十毫秒内被关掉时，
+    `setGraphicsEffect(None)` 会让 Qt 删掉 effect，动画的 target 静默变 None；
+    定时器到点再 `start()` 就刷出：
+
+        QPropertyAnimation::updateState (opacity):
+        Changing state of an animation without target
+
+    更糟的是那一块内容会**永远停在 opacity=0**（动画没跑，而初始值就是 0）。
+
+    现在走 `anim_guard.deferred_start`：到点前先查 `targetObject()`，
+    已经失效就直接把 effect 摘掉——内容以不透明的最终态显示，而不是消失。
     """
+    from ui.anim_guard import deferred_start
+
     anims = []
     for i, w in enumerate(widgets):
         if w is None:
@@ -45,10 +62,24 @@ def stagger_reveal(widgets, *, delay_step=70, duration=320, start_delay=0):
         anims.append(anim)
 
         delay = int(start_delay + i * delay_step)
-        # 每块单独定一个 Timer：用 singleShot 保持调用顺序清晰，
-        # 且不依赖前一块是否完成（错峰是靠时间差，不是靠串联）
-        QTimer.singleShot(delay, anim.start)
+        # 每块单独定一个 Timer：保持调用顺序清晰，
+        # 且不依赖前一块是否完成（错峰靠时间差，不是靠串联）
+        deferred_start(anim, delay,
+                       on_skipped=lambda widget=w: _drop_effect(widget))
     return anims
+
+
+def _drop_effect(widget):
+    """摘掉控件的 opacity effect，让它以最终态（不透明）显示。
+
+    目标已失效时调用：动画跑不了，但**内容不能永远是透明的**。
+    """
+    try:
+        if widget is not None:
+            widget.setGraphicsEffect(None)
+            widget.update()
+    except Exception:
+        pass
 
 
 def reveal_window(dialog, *, fade_ms=220):

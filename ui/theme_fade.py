@@ -314,7 +314,27 @@ class ThemeFader(QObject):
             self._base_margins = (m.left(), m.top(), m.right(), m.bottom())
 
     def _teardown(self):
-        """恢复常态：边距归位、藏遮罩、摘 effect。"""
+        """恢复常态：边距归位、藏遮罩、摘 effect。
+
+        ## ⚠ 摘 effect 之前必须先停掉动画
+
+        `setGraphicsEffect(None)` 会让 Qt **delete** 那个 effect。
+        而本类里的 `fade` 动画正指着它——effect 一没，
+        动画的 `targetObject()` 立刻变成 None。
+
+        如果动画还在跑（或刚被 `_stop_anim` 之外的地方启动过），
+        Qt 会在下一帧报：
+
+            QPropertyAnimation::updateState (opacity):
+            Changing state of an animation without target
+
+        实测触发路径：换主题过程中关掉窗口 / 快速连续切主题，
+        `_teardown` 先于动画结束被调用。
+
+        所以顺序必须是「先 stop，再摘 effect」。`_stop_anim()` 已经做了
+        stop + 把 opacity 复位，这里显式调用它而不是依赖调用方。
+        """
+        self._stop_anim()
         self._ins_r = 0.0
         self._ins_b = 0.0
         if self._layout is not None and self._base_margins is not None:

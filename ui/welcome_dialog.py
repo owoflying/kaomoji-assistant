@@ -31,7 +31,7 @@
 import os
 
 from PySide6.QtCore import (
-    QAbstractAnimation, QEasingCurve, QPropertyAnimation, QPoint, Qt, QTimer,
+    QAbstractAnimation, QEasingCurve, QPropertyAnimation, QPoint, Qt,
 )
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -83,6 +83,27 @@ STEPS = (
 #: ⚠ 这是**旧接口**：分步向导改造后内容已挪进 STEPS。
 #: 保留它是为了不破坏外部引用（测试、插件），值从 STEPS 派生，
 #: 两边永远一致。
+def _drop_reveal_effect(widget):
+    """摘掉欢迎页某一块的 opacity effect，让它以最终态（不透明）显示。
+
+    ## 什么时候会被调用
+
+    `_reveal_items()` 的错峰动画是**延迟启动**的（最长约 440ms）。
+    如果用户在这之前就点「跳过」/关掉窗口，控件连带 effect 一起没了，
+    动画的目标失效——这时动画跑不起来。
+
+    而 effect 的初始 opacity 是 **0.0**。动画不跑，那块内容就永远看不见。
+    所以目标失效时必须主动摘掉 effect（摘掉后控件按自身绘制，
+    也就是完全可见），否则用户看到的是"欢迎页有个空洞"。
+    """
+    try:
+        if widget is not None:
+            widget.setGraphicsEffect(None)
+            widget.update()
+    except Exception:
+        pass
+
+
 def _highlight_from_step(step):
     """从 STEPS 的一个条目提取（图标, 名称, 首段说明）。"""
     icon, title, text, _extra = step
@@ -641,7 +662,26 @@ class WelcomeDialog(QDialog):
         self._reveal_items(new._reveal_items, start_delay=90)
 
     def _reveal_items(self, items, start_delay=0):
-        """让元素依次淡入。"""
+        """让元素依次淡入。
+
+        ## ⚠ 延迟启动期间目标可能被销毁
+
+        原来是 `QTimer.singleShot(delay, a.start)`：只 hold 住动画，
+        而 effect 归控件所有。这几百毫秒内用户点了「跳过」把欢迎页关掉，
+        effect 会被 Qt 删除，动画的 target 变成 None，
+        定时器到点 `start()` 就刷出：
+
+            QPropertyAnimation::updateState (opacity):
+            Changing state of an animation without target
+
+        欢迎页的错峰延迟最长到 90 + 5×70 = 440ms，窗口关得快的用户
+        必然撞上——这是本项目最容易复现的一条噪音。
+
+        现在走 `anim_guard.deferred_start`，到点先查目标是否还在；
+        不在就摘 effect 让内容以最终态显示（而不是永远停在 opacity=0）。
+        """
+        from ui.anim_guard import deferred_start
+
         for i, w in enumerate(items):
             if w is None:
                 continue
@@ -657,7 +697,9 @@ class WelcomeDialog(QDialog):
             a.setEndValue(1.0)
             a.setEasingCurve(QEasingCurve.OutCubic)
             self._anims.append(a)
-            QTimer.singleShot(int(start_delay + i * 70), a.start)
+            deferred_start(
+                a, int(start_delay + i * 70),
+                on_skipped=lambda widget=w: _drop_reveal_effect(widget))
 
     # ------------------------------------------------------------ 入场
     def showEvent(self, e):

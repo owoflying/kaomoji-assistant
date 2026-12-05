@@ -134,6 +134,10 @@ class BackupSelectDialog(QDialog):
             body_lay.addWidget(self._make_row(cat, item, preselected))
             has_any = True
 
+            # 插件本体：在分类卡片下面展开**逐个插件**的勾选
+            if cat == "plugin_bodies" and item.get("plugins"):
+                body_lay.addWidget(self._make_plugin_panel(item["plugins"]))
+
         if not has_any:
             empty = QLabel("这里还没有可迁移的数据。")
             empty.setObjectName("Caption")
@@ -226,16 +230,119 @@ class BackupSelectDialog(QDialog):
         self._boxes[cat] = box
         return card
 
+    def _make_plugin_panel(self, plugins):
+        """「插件本体」卡片下的逐插件清单。
+
+        ## 为什么需要这一层
+
+        只有一个「插件本体」勾选框时，用户只能全带或全不带。
+        但真实场景里经常是"带走我自己写的两个，别把示例插件也搬过去"，
+        或者反过来："那些示例我本机有，不用重复装"。
+
+        所以展开到插件粒度：每个插件一行，显示名称、版本、文件数、体积。
+
+        ## 与上级勾选框的联动
+
+        父级勾选 = 全选/全不选这些插件；但**单独取消某个插件不会**
+        取消父级（否则用户取消一个子项就等于放弃了整个分类，
+        与他的意图相反）。父级的勾选状态由"是否还有子项被选中"驱动。
+        """
+        self._plugin_boxes = {}
+
+        panel = QFrame()
+        panel.setObjectName("Card")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(28, 6, 12, 10)   # 左缩进，体现从属关系
+        lay.setSpacing(2)
+
+        # 顶部一行小操作
+        row = QHBoxLayout()
+        tip = QLabel("包含哪些插件：")
+        tip.setObjectName("Caption")
+        row.addWidget(tip)
+        row.addStretch(1)
+        for text, fn in (("全选", lambda: self._set_all_plugins(True)),
+                         ("全不选", lambda: self._set_all_plugins(False))):
+            b = QPushButton(text)
+            b.setMinimumHeight(24)
+            b.setMaximumHeight(24)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+
+        for p in plugins:
+            pid = str(p.get("id") or "")
+            if not pid:
+                continue
+            name = str(p.get("name") or pid)
+            ver = str(p.get("version") or "")
+            n = int(p.get("count") or p.get("files_count") or 0)
+            if not n:
+                files = p.get("files") or []
+                n = len(files) if isinstance(files, list) else 0
+            size = int(p.get("size") or 0)
+
+            label = name
+            if ver:
+                label += "  v%s" % ver
+            if pid != name:
+                label += "  （%s）" % pid
+
+            box = QCheckBox(label)
+            box.setObjectName("Caption")
+            box.setChecked(True)
+            box.setToolTip("%s\n%d 个文件 · %s\nid: %s"
+                           % (name, n, backup.human_size(size), pid))
+            box.toggled.connect(lambda *_a: self._refresh_summary())
+            lay.addWidget(box)
+
+            stat = QLabel("    %d 个文件 · %s" % (n, backup.human_size(size)))
+            stat.setObjectName("Caption")
+            lay.addWidget(stat)
+
+            self._plugin_boxes[pid] = box
+
+        # 父级状态跟着子项走
+        self._sync_parent_from_plugins()
+        return panel
+
+    def _set_all_plugins(self, checked):
+        for box in getattr(self, "_plugin_boxes", {}).values():
+            box.setChecked(bool(checked))
+
+    def _sync_parent_from_plugins(self):
+        """让「插件本体」的勾选框反映子项状态（只改勾选态，不覆盖用户意图）。"""
+        boxes = getattr(self, "_plugin_boxes", None)
+        parent = self._boxes.get("plugin_bodies")
+        if not boxes or parent is None or not parent.isEnabled():
+            return
+        any_on = any(b.isChecked() for b in boxes.values())
+        all_on = all(b.isChecked() for b in boxes.values())
+        if not any_on:
+            parent.setChecked(False)
+        elif all_on:
+            parent.setChecked(True)
+        else:
+            # 半选：Qt 的 QCheckBox 支持 PartiallyChecked，
+            # 但父框 isChecked() 在 part 态下是 False，会误判成"没选"。
+            # 这里保持勾上（表示"这一类要参与"），由 selected_plugins 精确列出。
+            parent.setChecked(True)
+
     # ------------------------------------------------------------ 状态
     def _set_all(self, checked):
         for box in self._boxes.values():
             if box.isEnabled():
                 box.setChecked(bool(checked))
+        self._set_all_plugins(bool(checked))
 
     def _invert(self):
         for box in self._boxes.values():
             if box.isEnabled():
                 box.setChecked(not box.isChecked())
+        boxes = getattr(self, "_plugin_boxes", {})
+        for box in boxes.values():
+            box.setChecked(not box.isChecked())
+        self._sync_parent_from_plugins()
 
     def selected_categories(self):
         """勾选且**有数据**的分类（有序）。"""
@@ -247,6 +354,19 @@ class BackupSelectDialog(QDialog):
             out.append(cat)
         return out
 
+    def selected_plugins(self):
+        """勾选的插件 id 列表。
+
+        :return: None 表示"不筛插件"（插件本体没选，或没有插件信息）；
+                 列表表示只要这些插件（可能是空列表 = 用户全不选）。
+        """
+        if "plugin_bodies" not in self.selected_categories():
+            return None
+        boxes = getattr(self, "_plugin_boxes", None)
+        if not boxes:
+            return None
+        return [pid for pid, box in boxes.items() if box.isChecked()]
+
     def _refresh_summary(self):
         cats = self.selected_categories()
         count = size = 0
@@ -255,6 +375,28 @@ class BackupSelectDialog(QDialog):
             count += int(item.get("count") or 0)
             size += int(item.get("size") or 0)
 
+        # 插件本体被部分勾选时，按实际选中的插件重算这一类的文件数与体积
+        extra = ""
+        if "plugin_bodies" in cats:
+            picked = self.selected_plugins()
+            boxes = getattr(self, "_plugin_boxes", None)
+            if boxes and picked is not None:
+                mine = [p for p in (self._info.get("plugin_bodies", {})
+                                    .get("plugins") or [])
+                        if str(p.get("id")) in picked]
+                if mine:
+                    whole = self._info.get("plugin_bodies") or {}
+                    count -= int(whole.get("count") or 0)
+                    size -= int(whole.get("size") or 0)
+                    for p in mine:
+                        count += int(len(p.get("files") or [])
+                                     or p.get("files_count") or 0)
+                        size += int(p.get("size") or 0)
+                    extra = "，其中插件本体选了 %d 个" % len(mine)
+                elif not mine:
+                    # 一个插件都没选 → 等于没选「插件本体」
+                    cats = [c for c in cats if c != "plugin_bodies"]
+
         if not cats:
             self._summary.setText(
                 "没有勾选任何内容 — 请至少选择一项。")
@@ -262,8 +404,8 @@ class BackupSelectDialog(QDialog):
         else:
             names = "、".join(backup.category_label(c) for c in cats)
             self._summary.setText(
-                "已选 %d 类（%s）：共 %d 个文件，%s"
-                % (len(cats), names, count, backup.human_size(size)))
+                "已选 %d 类（%s）：共 %d 个文件，%s%s"
+                % (len(cats), names, count, backup.human_size(size), extra))
             self._ok_btn.setEnabled(count > 0)
 
         if callable(self._on_items_changed):
@@ -274,8 +416,13 @@ class BackupSelectDialog(QDialog):
 
 
 def ask_categories(info, mode="export", preselected=None, context="",
-                   theme=None, parent=None):
-    """弹出选择框；返回选中的分类列表，取消返回 None。
+                   theme=None, parent=None, with_plugins=False):
+    """弹出选择框。
+
+    :param with_plugins: 为真时额外询问**选哪些插件**。
+    :return:
+        with_plugins=False → 选中的分类列表（取消返回 None）
+        with_plugins=True  → `(分类列表, 插件id列表或None)`（取消返回 None）
 
     ## 为什么返回 None 而不是空列表
 
@@ -287,4 +434,6 @@ def ask_categories(info, mode="export", preselected=None, context="",
         context=context, theme=theme, parent=parent)
     if dlg.exec() != QDialog.Accepted:
         return None
+    if with_plugins:
+        return dlg.selected_categories(), dlg.selected_plugins()
     return dlg.selected_categories()

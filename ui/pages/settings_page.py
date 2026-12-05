@@ -433,11 +433,12 @@ class SettingsPage(QWidget):
                 "本机还没有可导出的数据（用一段时间后再来试试）。")
             return
 
-        cats = ask_categories(
+        cats, plugins = ask_categories(
             info, mode="export",
             context="数据来自：%s" % data_dir,
             theme=getattr(self, "_theme", None),
-            parent=self.window())
+            parent=self.window(),
+            with_plugins=True)
         if cats is None:
             return                     # 用户取消，什么都不做
 
@@ -468,7 +469,8 @@ class SettingsPage(QWidget):
             except Exception:
                 pass
             ok, msg, manifest = backup.export_all(
-                data_dir, path, app_version=version, categories=cats)
+                data_dir, path, app_version=version, categories=cats,
+                plugins=plugins)
         finally:
             self.backup_export_btn.setEnabled(True)
 
@@ -525,16 +527,27 @@ class SettingsPage(QWidget):
         if ver:
             ctx += "　导出版本：%s" % ver
 
-        cats = ask_categories(
+        cats, plugins = ask_categories(
             info, mode="import", context=ctx,
             theme=getattr(self, "_theme", None),
-            parent=self.window())
+            parent=self.window(),
+            with_plugins=True)
         if cats is None:
             return
 
         # 二次确认：把"即将覆盖哪几类"再列一遍
         will = [backup.category_label(c) for c in cats]
         n_total = sum(int((info.get(c) or {}).get("count") or 0) for c in cats)
+        if "plugin_bodies" in cats and plugins is not None:
+            n_total = sum(
+                int(p.get("files_count") or 0)
+                for p in ((info.get("plugin_bodies") or {}).get("plugins") or [])
+                if str(p.get("id")) in plugins)
+            n_total += sum(int((info.get(c) or {}).get("count") or 0)
+                           for c in cats if c != "plugin_bodies")
+            will = [("插件本体（%d 个）" % len(plugins))
+                    if c == "plugin_bodies" else backup.category_label(c)
+                    for c in cats]
         lines = [
             "将还原 %d 类：%s" % (len(will), "、".join(will)),
             "共 %d 个文件。" % n_total,
@@ -561,7 +574,8 @@ class SettingsPage(QWidget):
 
             QApplication.processEvents()
             ok, msg, detail = backup.import_all(
-                path, runtime.app_data_dir(), categories=cats)
+                path, runtime.app_data_dir(), categories=cats,
+                plugins=plugins)
         finally:
             self.backup_import_btn.setEnabled(True)
 

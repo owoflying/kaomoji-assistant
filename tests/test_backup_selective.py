@@ -143,16 +143,28 @@ def test_survey_counts_and_sizes(tmp_path):
     assert "welcome_shown.txt" not in all_files
 
 
-def test_manifest_by_category_matches_survey_shape(tmp_path):
-    """导入侧的分类聚合与导出侧**同构**，界面才能共用一套渲染。"""
+def test_manifest_by_category_matches_survey_shape(tmp_path, monkeypatch):
+    """导入侧的分类聚合与导出侧**同构**，界面才能共用一套渲染。
+
+    `plugin_bodies` 这一类额外带 `plugins` 明细（逐个插件），
+    这是给导入侧展开"每个插件一行"用的，其它分类没有这个字段。
+    """
+    from core import runtime
+
+    monkeypatch.setattr(runtime, "plugins_dir",
+                        lambda: str(tmp_path / "no_plugins"))
     root = str(tmp_path / "data")
     _make_dataset(root)
     _ok, _msg, m = backup.export_all(root, str(tmp_path / "b.zip"))
     by_cat = backup.manifest_by_category(m)
     assert set(by_cat) == set(backup.CATEGORY_ORDER)
     assert by_cat["content"]["count"] == 2
-    for v in by_cat.values():
-        assert set(v) == {"count", "size", "files"}
+    base = {"count", "size", "files"}
+    for cat, v in by_cat.items():
+        if cat == "plugin_bodies":
+            assert set(v) == base | {"plugins"}
+        else:
+            assert set(v) == base
 
 
 # ---------------------------------------------------------------- 导入

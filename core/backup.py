@@ -70,6 +70,29 @@ EXPORT_DIRS = (
     ("plugins", "plugins", "插件私有设置"),
 )
 
+#: 包内路径前缀：插件本体统一放在这个虚拟目录下。
+#:
+#: ## 为什么不能直接沿用真实路径
+#:
+#: 插件本体在**数据目录之外**（源码态是 `<项目>/plugins`，
+#: 打包态是 `%APPDATA%/KaomojiAssistant/plugins`）。而包里其它文件
+#: 都是"相对数据目录"的路径。
+#:
+#: 如果直接把真实相对路径写进包里，会和「插件私有设置」撞名——
+#: 后者在源码态下恰好也叫 `plugins/`（`data/plugin_settings/` 是设置，
+#: 但 `EXPORT_DIRS` 当年写的是 `plugins`，扫的其实是数据目录下的
+#: `plugins/`，源码态下压根不存在）。这正是插件本体从没被备份过的原因。
+#:
+#: 用 `plugin_bodies/<插件id>/...` 这个**独立的包内命名空间**，
+#: 导入时再映射回 `plugins_dir()`，两个概念彻底分开。
+PLUGIN_BODY_PREFIX = "plugin_bodies"
+
+#: 收集插件本体时跳过的文件/目录（不该进备份的东西）
+_PLUGIN_SKIP_DIRS = frozenset({"__pycache__", ".git", ".idea", ".vscode",
+                               "node_modules", ".pytest_cache"})
+_PLUGIN_SKIP_EXT = frozenset({".pyc", ".pyo", ".pyd"})
+_PLUGIN_SKIP_NAMES = frozenset({".DS_Store", "Thumbs.db"})
+
 #: 包里清单文件的名字
 MANIFEST = "manifest.json"
 
@@ -79,9 +102,12 @@ MANIFEST = "manifest.json"
 #: v2：支持**按分类导出**，manifest 增加 `categories`（本次包含的分类 id）
 #:     和 `available`（本机实际有哪些分类可选）。v2 包依然能被只认 v1 的
 #:     读法消化（files 结构没变），所以是向后兼容的加法。
-FORMAT_VERSION = 2
+#: v3：新增 `plugin_bodies` 分类——插件本体（代码 + 清单）现在会被导出，
+#:     包内路径为 `plugin_bodies/<插件id>/...`。v2 包没有这个分类，
+#:     导入时它会自然缺席（`normalize_categories` 会丢弃包里不存在的项）。
+FORMAT_VERSION = 3
 
-#: 分类的中文名（界面与摘要共用，**唯一来源**）
+#: 分类 id -> 中文名（界面与摘要共用，**唯一来源**）
 CATEGORY_LABELS = {
     "settings": "设置",
     "appearance": "外观",
@@ -89,11 +115,12 @@ CATEGORY_LABELS = {
     "usage": "使用记录",
     "content": "自定义内容",
     "plugins": "插件设置",
+    "plugin_bodies": "插件本体",
 }
 
 #: 分类的展示顺序
 CATEGORY_ORDER = ("settings", "appearance", "learning", "usage",
-                  "content", "plugins")
+                  "content", "plugins", "plugin_bodies")
 
 #: 每个分类**导的是什么、导过去会怎样**（给界面上的说明文字用）。
 #:
@@ -138,6 +165,13 @@ CATEGORY_INFO = {
         "detail": "各插件的私有配置（哪些插件启用、插件自己的选项）。",
         "effect": "导入后插件的开关状态会跟备份一致；"
                   "备份里有、本机没装的插件不受影响。",
+    },
+    "plugin_bodies": {
+        "title": "插件本体",
+        "detail": "插件自己的代码与清单（每个插件目录下的 plugin.json 和"
+                  "入口脚本等全部文件）。",
+        "effect": "导入后这些插件会被**安装到本机**；同名插件会被整个覆盖。"
+                  "请注意：插件是能执行任意代码的程序，只应从可信来源导入。",
     },
 }
 
@@ -188,11 +222,115 @@ def default_name():
     return "kaomoji-backup-%s.zip" % _stamp()
 
 
-def collect(data_dir, categories=None):
-    """扫描数据目录，返回实际存在的可导出项。
+def _plugins_root(data_dir):
+    """插件本体所在目录。
+
+    ## ⚠ 它**不在** data_dir 里（源码态）
+
+    `core.runtime.plugins_dir()` 的语义：
+
+        打包态  %APPDATA%/KaomojiAssistant/plugins   <- 恰好在 data_dir 下
+        源码态  <项目根>/plugins                      <- 在 data_dir 之外
+
+    所以不能像其它文件那样 `os.path.join(data_dir, "plugins")`。
+    早先的做法正是如此：`EXPORT_DIRS` 里的 `"plugins"` 指向 data_dir 下，
+    源码态下那是个不存在的目录，于是**插件本体从来没有被备份过**，
+    而且不报错、没有任何提示。
+
+    这里统一走 runtime，两种形态都能定位到。
+    """
+    try:
+        from core import runtime
+
+        return runtime.plugins_dir()
+    except Exception:
+        # 兜底：按"数据目录下的 plugins"猜（打包态即如此）
+        return os.path.join(data_dir, "plugins")
+
+
+def _walk_plugin_dir(pdir):
+    """列出一个插件目录里**该进备份**的文件（相对路径列表, 总字节）。"""
+    files = []
+    size = 0
+    for dirpath, dirnames, filenames in os.walk(pdir):
+        # 就地过滤，避免 os.walk 继续进入这些目录
+        dirnames[:] = [d for d in dirnames if d not in _PLUGIN_SKIP_DIRS]
+        for fn in filenames:
+            if fn in _PLUGIN_SKIP_NAMES:
+                continue
+            if os.path.splitext(fn)[1].lower() in _PLUGIN_SKIP_EXT:
+                continue
+            full = os.path.join(dirpath, fn)
+            if not os.path.isfile(full):
+                continue
+            files.append(os.path.relpath(full, pdir).replace("\\", "/"))
+            try:
+                size += os.path.getsize(full)
+            except Exception:
+                pass
+    return sorted(files), size
+
+
+def list_plugins(data_dir):
+    """列出本机的插件（供界面逐插件勾选）。
+
+    :return: `[{id, name, version, api_version, files, size}, ...]` 按 id 排序。
+
+    读不出清单的插件**也列出来**（name 用 id 兜底）——
+    "它坏了"恰恰是用户最想排查/排除的情况，藏起来反而帮不上忙。
+    """
+    root = _plugins_root(data_dir)
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        pdir = os.path.join(root, name)
+        if not os.path.isdir(pdir) or name in _PLUGIN_SKIP_DIRS:
+            continue
+        files, size = _walk_plugin_dir(pdir)
+        if not files:
+            continue
+        meta = {"id": name, "name": name, "version": "",
+                "api_version": None, "files": files, "size": size}
+        try:
+            mf = os.path.join(pdir, "plugin.json")
+            if os.path.isfile(mf):
+                with open(mf, "r", encoding="utf-8") as f:
+                    m = json.load(f)
+                if isinstance(m, dict):
+                    meta["name"] = str(m.get("name") or name)
+                    meta["version"] = str(m.get("version") or "")
+                    meta["api_version"] = m.get("api_version")
+        except Exception:
+            pass
+        out.append(meta)
+    return out
+
+
+def normalize_plugins(plugins):
+    """规范化插件 id 筛选：None 表示全部，[] 表示空，其余去重排序。
+
+    与 `normalize_categories` 同样区分 None 和 []——前者是"没传参"，
+    后者是"用户把插件全取消勾选了"。
+    """
+    if plugins is None:
+        return None
+    seen = set()
+    out = []
+    for p in plugins:
+        s = str(p or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return tuple(sorted(out))
+
+
+def collect(data_dir, categories=None, plugins=None):
+    """扫描数据目录（以及插件目录），返回实际存在的可导出项。
 
     :param categories: 只要这些分类（None = 全部）。见 `normalize_categories`。
-    :return: `[(绝对路径, 相对路径, 分类, 说明), ...]`
+    :param plugins:    只要这些插件 id（None = 全部），只影响 plugin_bodies。
+    :return: `[(绝对路径, 包内相对路径, 分类, 说明), ...]`
 
     ## 为什么要先收集再打包
 
@@ -207,6 +345,7 @@ def collect(data_dir, categories=None):
     所以过滤只在这一处做。
     """
     want = normalize_categories(categories)
+    want_plugins = normalize_plugins(plugins)
     out = []
     seen = set()
     for rel, cat, desc in EXPORT_FILES:
@@ -232,25 +371,42 @@ def collect(data_dir, categories=None):
                     continue
                 seen.add(rel)
                 out.append((full, rel, cat, desc))
+
+    # ---- 插件本体（在数据目录之外，走独立包内命名空间）----
+    if "plugin_bodies" in want:
+        root = _plugins_root(data_dir)
+        for meta in list_plugins(data_dir):
+            pid = meta["id"]
+            if want_plugins is not None and pid not in want_plugins:
+                continue
+            pdir = os.path.join(root, pid)
+            for rel_in_plugin in meta["files"]:
+                full = os.path.join(pdir, rel_in_plugin.replace("/", os.sep))
+                if not os.path.isfile(full):
+                    continue
+                arc = "%s/%s/%s" % (PLUGIN_BODY_PREFIX, pid, rel_in_plugin)
+                if arc in seen:
+                    continue
+                seen.add(arc)
+                out.append((full, arc, "plugin_bodies",
+                            "插件 %s" % (meta["name"] or pid)))
     return out
 
 
-def survey(data_dir):
+def survey(data_dir, plugins=None):
     """**不做任何写入**地统计本机有哪些分类、各有多少文件多大。
 
     这是导出/导入对话框的"选项面板"数据来源——用户在勾选之前
     就该看到"外观：2 个文件（1.2 MB）"这种具体信息。
 
-    :return: dict（按 CATEGORY_ORDER 排好）:
-        {
-          "settings": {"count": 1, "size": 2048, "files": ["config.json"]},
-          ... 本机不存在的分类 count=0
-        }
+    :param plugins: 只统计这些插件 id（None = 全部），仅影响 plugin_bodies
+    :return: dict（按 CATEGORY_ORDER 排好），每项形如
+        {"count": 1, "size": 2048, "files": ["config.json"]}
     """
     buckets = {}
     for cat in CATEGORY_ORDER:
         buckets[cat] = {"count": 0, "size": 0, "files": []}
-    for full, rel, cat, _desc in collect(data_dir, None):
+    for full, rel, cat, _desc in collect(data_dir, None, plugins):
         b = buckets.setdefault(cat, {"count": 0, "size": 0, "files": []})
         b["count"] += 1
         b["files"].append(rel)
@@ -258,6 +414,30 @@ def survey(data_dir):
             b["size"] += os.path.getsize(full)
         except Exception:
             pass
+
+    # 插件本体额外带上逐插件明细，供界面展开成"每个插件一行"的勾选清单。
+    #
+    # ⚠ 明细里的 count/size 是**该类合计**，不是单个插件的——
+    #   单插件的数据在 files 列表里，界面按 `plugin_bodies/<id>/` 前缀拆。
+    if "plugin_bodies" in buckets:
+        detail = []
+        for meta in list_plugins(data_dir):
+            pid = meta["id"]
+            if plugins is not None and pid not in normalize_plugins(plugins):
+                continue
+            arc_prefix = "%s/%s/" % (PLUGIN_BODY_PREFIX, pid)
+            mine = [f for f in buckets["plugin_bodies"]["files"]
+                    if f.startswith(arc_prefix)]
+            detail.append({
+                "id": pid,
+                "name": meta.get("name") or pid,
+                "version": meta.get("version") or "",
+                "api_version": meta.get("api_version"),
+                "files": mine,
+                "files_count": len(mine),
+                "size": int(meta.get("size") or 0),
+            })
+        buckets["plugin_bodies"]["plugins"] = detail
     return buckets
 
 
@@ -266,6 +446,9 @@ def manifest_by_category(manifest):
 
     导入对话框用它展示"这个包里有什么"——与导出侧的 `survey()`
     保持同样的形状，界面就能用同一套代码渲染两侧的清单。
+
+    `plugin_bodies` 这一类会额外带 `plugins` 明细（逐个插件），
+    让导入侧也能展开成"每个插件一行"的勾选清单。
     """
     buckets = {}
     for cat in CATEGORY_ORDER:
@@ -277,14 +460,45 @@ def manifest_by_category(manifest):
         b["size"] += int(f.get("size", 0) or 0)
         if f.get("path"):
             b["files"].append(f["path"])
+
+    # 从包内路径反推"包含哪些插件"（包里没有插件目录树可查，只能看清单）
+    if "plugin_bodies" in buckets:
+        acc = {}
+        for path in buckets["plugin_bodies"]["files"]:
+            p = str(path or "")
+            prefix = PLUGIN_BODY_PREFIX + "/"
+            if not p.startswith(prefix):
+                continue
+            rest = p[len(prefix):]
+            if "/" not in rest:
+                continue
+            pid = rest.split("/", 1)[0]
+            item = acc.setdefault(pid, {"id": pid, "name": pid,
+                                        "version": "", "api_version": None,
+                                        "files": [], "files_count": 0,
+                                        "size": 0})
+            item["files"].append(p)
+            item["files_count"] += 1
+        # 体积从清单里补（按 path 索引，避免重复累加）
+        size_of = {}
+        for f in (manifest or {}).get("files", []):
+            if f.get("path"):
+                size_of[f["path"]] = int(f.get("size", 0) or 0)
+        for pid, item in acc.items():
+            item["size"] = sum(size_of.get(p, 0) for p in item["files"])
+        buckets["plugin_bodies"]["plugins"] = sorted(
+            acc.values(), key=lambda x: x["id"])
     return buckets
 
 
-def export_all(data_dir, out_path, app_version="", categories=None):
+def export_all(data_dir, out_path, app_version="", categories=None,
+               plugins=None):
     """把用户数据打成一个 zip。
 
     :param categories: 只导出这些分类（None = 全部）。
                        见 `normalize_categories` 对 None 和 [] 的区别说明。
+    :param plugins:    只导出这些插件的本体（None = 全部），
+                       仅对 `plugin_bodies` 分类生效。
     :param out_path: 目标 zip 路径
     :return: `(ok, message, manifest_dict)`
 
@@ -301,7 +515,7 @@ def export_all(data_dir, out_path, app_version="", categories=None):
     if not want:
         return (False, "没有勾选任何要导出的内容。", None)
 
-    items = collect(data_dir, want)
+    items = collect(data_dir, want, plugins)
     if not items:
         return (False, "勾选的分类里没有可导出的数据（本机还没产生这些数据）。",
                 None)
@@ -315,6 +529,11 @@ def export_all(data_dir, out_path, app_version="", categories=None):
         "available": list(survey(data_dir)),
         "files": [],
     }
+    # 记录"插件本体这一项具体带了哪几个插件"，便于事后核对与导入预览
+    if "plugin_bodies" in want:
+        picked = sorted({rel.split("/")[1] for _f, rel, c, _d in items
+                         if c == "plugin_bodies" and rel.count("/") >= 1})
+        manifest["plugins"] = picked
 
     tmp = out_path + ".part"
     try:
@@ -392,12 +611,15 @@ def _safe_relpath(rel):
     return norm
 
 
-def import_all(package_path, data_dir, make_backup=True, categories=None):
-    """把备份包还原到数据目录。
+def import_all(package_path, data_dir, make_backup=True, categories=None,
+               plugins=None):
+    """把备份包还原到数据目录（插件本体还原到插件目录）。
 
     :param make_backup: 导入前是否先备份现有数据（默认 True）
     :param categories:  只导入这些分类（None = 包里有什么就导什么）。
                         见 `normalize_categories`。
+    :param plugins:     只导入这些**插件本体**（None = 包里有哪些就导哪些）。
+                        只对 `plugin_bodies` 分类生效。
     :return: `(ok, message, detail_dict)`
 
     ## 为什么必须先备份
@@ -427,7 +649,11 @@ def import_all(package_path, data_dir, make_backup=True, categories=None):
                 data_dir, "backup-before-import-%s" % _stamp())
             os.makedirs(backup_dir, exist_ok=True)
             n_saved = 0
-            # 按分类白名单挑要备份的现有文件（与本次导入范围一致）
+            # 按分类白名单挑要备份的现有文件（与本次导入范围一致）。
+            #
+            # ⚠ 这里也走 collect()，所以插件本体会被一起备份——它虽然在
+            #   数据目录之外，但 collect 已经用 PLUGIN_BODY_PREFIX 把
+            #   包内路径统一了，落盘到 backup_dir 时同样保持这个结构。
             for full, rel, cat, _desc in collect(data_dir, want):
                 dst = os.path.join(backup_dir, rel.replace("/", os.sep))
                 os.makedirs(os.path.dirname(dst) or backup_dir,
@@ -471,12 +697,24 @@ def import_all(package_path, data_dir, make_backup=True, categories=None):
                 if _category_of(rel) not in want:
                     skipped_category.append(rel)
                     continue
-                dst = os.path.join(data_dir, rel.replace("/", os.sep))
+                # 插件本体按 id 再筛一次（用户可能只要其中几个）
+                if rel.startswith(PLUGIN_BODY_PREFIX + "/"):
+                    want_plugins = normalize_plugins(plugins)
+                    if want_plugins is not None:
+                        pid = rel[len(PLUGIN_BODY_PREFIX) + 1:].split("/")[0]
+                        if pid not in want_plugins:
+                            skipped_category.append(rel)
+                            continue
+                target = _target_path(rel, data_dir)
+                if target is None:
+                    skipped.append(rel)
+                    continue
+                dst, shown = target
                 os.makedirs(os.path.dirname(dst) or data_dir, exist_ok=True)
                 with zf.open(info, "r") as src:
                     with open(dst, "wb") as out:
                         shutil.copyfileobj(src, out)
-                written.append(rel)
+                written.append(shown)
     except Exception as e:
         return (False, "导入过程中出错：%s" % e,
                 {"written": written, "skipped": skipped,
@@ -490,12 +728,69 @@ def import_all(package_path, data_dir, make_backup=True, categories=None):
         if skipped_category:
             return (False, "选中的分类在备份包里没有对应文件。", detail)
         return (False, "备份包里没有可导入的文件。", detail)
-    return (True, "已还原 %d 个文件" % len(written), detail)
+    msg = "已还原 %d 个文件" % len(written)
+    n_plugins = len([w for w in written
+                     if w.startswith(PLUGIN_BODY_PREFIX + "/")])
+    if n_plugins:
+        # 让用户明确知道"装了几个插件的代码"，而不是笼统的"N 个文件"
+        pids = sorted({w.split("/")[1] for w in written
+                       if w.startswith(PLUGIN_BODY_PREFIX + "/")
+                       and w.count("/") >= 2})
+        msg += "（含 %d 个插件：%s）" % (len(pids), "、".join(pids))
+        detail["plugins"] = pids
+    return (True, msg, detail)
+
+
+def _target_path(rel, data_dir):
+    """包内路径 → (落盘绝对路径, 展示用路径)；不合法返回 None。
+
+    ## 两套落点
+
+    绝大多数文件落在 `data_dir` 下（包内路径就是相对数据目录的路径）。
+
+    例外是**插件本体**：它们在包内用 `plugin_bodies/<id>/...` 这个
+    独立命名空间（见 `PLUGIN_BODY_PREFIX`），落盘时要映射回
+    `runtime.plugins_dir()`——那可能是数据目录之外的位置（源码态）。
+
+    展示用路径也相应换成 `plugin_bodies/<id>/...` 的形式，
+    让结果列表里能一眼看出"这些是装进去的插件代码"。
+    """
+    rel = str(rel or "").replace("\\", "/")
+    prefix = PLUGIN_BODY_PREFIX + "/"
+    if not rel.startswith(prefix):
+        return os.path.join(data_dir, rel.replace("/", os.sep)), rel
+
+    rest = rel[len(prefix):]
+    parts = rest.split("/")
+    # 至少要 `plugin_bodies/<id>/<file>`，且每段都不能是 .. 或空
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return None
+    pid = parts[0]
+    if pid in (".", "..") or pid in _PLUGIN_SKIP_DIRS:
+        return None
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    if os.path.splitext(parts[-1])[1].lower() in _PLUGIN_SKIP_EXT:
+        return None
+
+    root = _plugins_root(data_dir)
+    dst = os.path.join(root, pid, *parts[1:])
+    # 双保险：确保没有逃出插件根目录
+    try:
+        if os.path.commonpath([os.path.abspath(root),
+                               os.path.abspath(dst)]) != \
+                os.path.abspath(root):
+            return None
+    except Exception:
+        return None
+    return dst, rel
 
 
 def _category_of(rel):
     """规范化后的相对路径属于哪个分类；不属于任何分类返回 None。"""
     rel = str(rel or "").replace("\\", "/")
+    if rel.startswith(PLUGIN_BODY_PREFIX + "/"):
+        return "plugin_bodies"
     for name, cat, _desc in EXPORT_FILES:
         if rel == name:
             return cat
@@ -508,6 +803,10 @@ def _category_of(rel):
 def _is_allowed(rel):
     """rel（已规范化）是否在白名单内。"""
     rel = rel.replace("\\", "/")
+    if rel.startswith(PLUGIN_BODY_PREFIX + "/"):
+        # 插件本体：只要路径结构合法就允许（具体校验在 _target_path 里，
+        # 那里还会检查扩展名与目录逃逸）
+        return rel.count("/") >= 2
     for name, _cat, _desc in EXPORT_FILES:
         if rel == name:
             return True

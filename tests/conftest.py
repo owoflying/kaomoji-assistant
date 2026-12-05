@@ -40,6 +40,35 @@ def _isolate_appdata(tmp_path_factory):
         os.environ["APPDATA"] = old
 
 
+@pytest.fixture(autouse=True)
+def _isolate_plugins_dir(tmp_path, monkeypatch):
+    """把**插件目录**指到一个空临时位置。
+
+    ## 为什么必须隔离
+
+    插件本体不在数据目录里，而是由 `core.runtime.plugins_dir()` 决定：
+
+        源码态  <项目根>/plugins     ← 常年躺着示例插件
+        打包态  %APPDATA%/.../plugins
+
+    备份功能会把它当作 `plugin_bodies` 分类一起收集。测试里如果不隔离，
+    任何用临时数据目录跑 `backup.export_all()` 的用例都会**顺手把仓库里的
+    真实示例插件打进去**，导致：
+
+        * "空目录不该导出成功"这类断言失效
+        * 用例数量/体积随仓库里新增的示例插件而变，结果不稳定
+        * 测试会读到工作区的真实文件（违反本文件开头的"绝不写真实磁盘"）
+
+    需要测插件本体的用例，自己 `monkeypatch` 一个带内容的目录即可
+    （`monkeypatch` 会在用例结束后自动还原，优先级高于本夹具）。
+    """
+    from core import runtime
+
+    empty = str(tmp_path / "_no_plugins")
+    monkeypatch.setattr(runtime, "plugins_dir", lambda: empty)
+    yield empty
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """整个会话共用一个 QApplication（Qt 不允许建第二个）。"""

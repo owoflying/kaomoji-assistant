@@ -90,8 +90,21 @@ def test_export_excludes_machine_local_files(tmp_path):
     assert "last_seen_version.txt" not in names
 
 
-def test_export_fails_cleanly_on_empty_dir(tmp_path):
-    """空目录不该生成一个"看起来成功"的空包。"""
+def test_export_fails_cleanly_on_empty_dir(tmp_path, monkeypatch):
+    """空目录不该生成一个"看起来成功"的空包。
+
+    ⚠ 必须把插件目录也指到空位置。
+
+    插件本体在**数据目录之外**（`runtime.plugins_dir()`），所以"数据目录为空"
+    不代表"没有可导出的东西"——源码态下 `plugins_dir()` 指向项目根的
+    `plugins/`，那里常年躺着示例插件。不隔离的话这条用例会去打包真实插件，
+    结果 `ok=True`，看起来像回归，其实是测试没有把前提说清楚。
+    """
+    from core import runtime
+
+    empty_plugins = str(tmp_path / "no_plugins")
+    monkeypatch.setattr(runtime, "plugins_dir", lambda: empty_plugins)
+
     root = str(tmp_path / "empty")
     os.makedirs(root, exist_ok=True)
     ok, msg, m = backup.export_all(root, str(tmp_path / "b.zip"))

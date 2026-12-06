@@ -603,7 +603,10 @@ def build_inject_dll(log=None):
     # 所有输入输出都用**绝对路径**，所以工作目录换成临时目录不影响结果。
     cl_cmd = [cl, "/nologo", "/utf-8", "/O2", "/LD", "/MT", "/GS-",
               "/Fe:" + out_dll, src_c,
-              "/link", "/INCREMENTAL:NO", "/DEF:" + src_def]
+              # user32.lib：MessageBoxW 在里。不加会报
+              #   LNK2019: 无法解析的外部符号 __imp_MessageBoxW
+              # 只有链接期才会发现，编译期看源码完全正常。
+              "/link", "/INCREMENTAL:NO", "/DEF:" + src_def, "user32.lib"]
     try:
         r2 = subprocess.run(cl_cmd, capture_output=True, text=True,
                             encoding="utf-8", errors="replace",

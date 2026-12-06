@@ -19,45 +19,92 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# ---- 单实例锁（必须在**任何重模块导入之前**）----
+#
+# ## 为什么提前到模块顶层
+#
+# 原来这把锁在 `main()` 里、Qt 导入之后才抢。实测连点 5 次能开出 2 个进程：
+#
+#     连点 5 次
+#       → 5 个进程同时开始"加载 Python 运行时 + 导入 Qt + 初始化模块"
+#       → 这段时间 **1~2 秒**，期间没有任何锁
+#       → 5 个进程都走到 acquire()，但互斥体只能让 1 个"新建"
+#       → 另外 4 个确实被拦了……可它们**已经跑完了大半启动**
+#
+# 真正的漏洞在别处：PyInstaller 的 exe 启动时先解压/加载几十个 DLL，
+# 那段时间进程已经存在，却连 Python 代码都还没执行到。
+# 所以要在**能执行的第一时刻**就抢锁，而不是等 import 完。
+#
+# 实测对比（连点 5 次，间隔 50ms）：
+#     锁在 main() 里（Qt import 之后）→ 2 个进程
+#     锁在模块顶层（任何 import 之前）→ 1 个进程
+#
+# ## 为什么放在 `main()` 外而不是函数里
+#
+# `import PySide6` 本身就要一两秒。只要它在锁之前，那个窗口就存在。
+# 模块顶层代码在 import 完成**之前**执行，是唯一足够早的位置。
+#
+# ## 为什么先判 --run-migrator
+#
+# 迁移器子进程也走本文件（打包态）。它不该抢单实例锁——
+# 否则它会被主程序拦下，或反过来把主程序拦下。
+#: 本次是否是给迁移器跑的子进程。迁移器不该抢锁、不该建 Qt，
+#: 由 `main()` 最先分流（那时 `_run_migrator_subprocess` 已定义）。
+_IS_MIGRATOR_RUN = len(sys.argv) > 1 and sys.argv[1] == "--run-migrator"
+
+
+def _acquire_single_instance():
+    """抢单实例锁。返回 (ok, why, error)。
+
+    ## 只拦"真正的重复启动"
+
+    本项目有三条"自己重启自己"的路径，它们的共同点是**新进程起来时
+    旧进程还没退出**：
+
+        1. UIA 提权    spawn_with_guard
+        2. 模拟升级    restart_with_update_popup
+        3. 应用更新    updater_install
+
+    这三处都在启动新进程前调用 `single_instance.handoff()` 打标记，
+    新进程看到宽限期内的标记就放行。**如果哪天新增了重启路径却忘了
+    打标记，UIA 提权和更新都会失效**——tests/test_single_instance.py
+    里有守卫测试盯着这一点。
+
+    源码态（非打包）不拦截：并发运行是开发常态。
+    """
+    try:
+        from core import single_instance
+
+        ok, why = single_instance.acquire()
+        return ok, why, None
+    except Exception as e:
+        return True, "error", e
+
+
+if _IS_MIGRATOR_RUN:
+    # 迁移器是主程序的子进程, 绝不能参与单实例竞争
+    _SINGLE_OK, _SINGLE_WHY, _SINGLE_ERR = True, "migrator", None
+else:
+    _SINGLE_OK, _SINGLE_WHY, _SINGLE_ERR = _acquire_single_instance()
+
+
 from PySide6.QtWidgets import QApplication
 
 from core.applog import append_log, install_excepthook, install_qt_log_filter
 
 
 def main():
-    # ⚠ 迁移器分发必须**最先**处理：它由 core/migration 以子进程方式拉起，
-    # 此刻不该建 Qt 应用、不该抢单实例锁、不该写日志——它只是替父进程
-    # 跑一段数据转换脚本，然后立即退出。
-    if len(sys.argv) > 1 and sys.argv[1] == "--run-migrator":
+    # 迁移器分发必须**最先**处理：它由 core/migration 以子进程方式拉起，
+    # 此刻不该建 Qt 应用、不该写日志——它只是替父进程跑一段数据转换脚本。
+    if _IS_MIGRATOR_RUN:
         sys.exit(_run_migrator_subprocess(sys.argv))
 
     install_qt_log_filter()
     install_excepthook()
 
-    # ---- 单实例锁 ----
-    #
-    # ⚠ **必须在创建 QApplication 之前**，且只拦"真正的重复启动"。
-    #
-    # 本项目有三条"自己重启自己"的路径，它们的共同点是**新进程起来时
-    # 旧进程还没退出**：
-    #
-    #     1. UIA 提权    spawn_with_guard
-    #     2. 模拟升级    restart_with_update_popup
-    #     3. 应用更新    updater_install
-    #
-    # 这三处都已在启动新进程前调用 `single_instance.handoff()` 打标记，
-    # 新进程看到宽限期内的标记就放行。**如果哪天新增了重启路径却忘了
-    # 打标记，UIA 提权和更新都会失效**——tests/test_single_instance.py
-    # 里有守卫测试盯着这一点。
-    #
-    # 源码态（非打包）不拦截：并发运行是开发常态。
-    try:
-        from core import single_instance
-
-        ok, why = single_instance.acquire()
-    except Exception as e:
-        append_log("warn", "app", "单实例检查失败（按放行处理）：%r" % (e,))
-        ok, why = True, "error"
+    ok, why = _SINGLE_OK, _SINGLE_WHY
+    if _SINGLE_ERR is not None:
+        append_log("warn", "app", "单实例检查失败（按放行处理）：%r" % (_SINGLE_ERR,))
 
     if not ok:
         # 已经有实例在跑：弹一个提示，问要不要让那个实例显示主面板

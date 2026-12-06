@@ -260,6 +260,9 @@ class AppRuntime:
     # ------------------------------------------------------------------
     def _build(self):
         self._ensure_uiaccess_at_startup()
+        # 完整性自检必须**早于托盘**：低于任务栏时托盘必然注册失败，
+        # 能重启就先重启，别等建完了再发现没有图标。
+        self._ensure_integrity_at_startup()
         self._apply_initial_theme()
         self._sync_autostart()
         self._build_core()
@@ -278,6 +281,56 @@ class AppRuntime:
         零副作用——函数内部先读配置。
         """
         uia_elevation.ensure_uiaccess(self.config, append_log)
+
+    def _ensure_integrity_at_startup(self):
+        """检测到完整性低于任务栏时，重启自身以期拿到正常级别。
+
+        ## 为什么要单独做这一步
+
+        `Shell_NotifyIcon` 返回 `ACCESS_DENIED` 时托盘完全隐身，
+        而 Qt 不报错——用户只会看到"程序在跑、热键能用、就是没有图标"。
+        能提前判断出"必然失败"，就应该在**建托盘之前**处理掉。
+
+        ## 为什么只重启一次
+
+        进程完整性由「exe 文件的 Mandatory Label」决定。
+        文件标签是 Low 时，普通重启拿到的还是 Low，再重启也没用。
+        所以只试一次，失败就提示用户手动处理（见 `describe_failure`）。
+        """
+        try:
+            from core import integrity_fix, native_tray
+
+            bad, why = native_tray.needs_integrity_raise()
+            if not bad:
+                return
+            append_log("warn", "tray", "检测到降权：%s" % why)
+            ok, msg = integrity_fix.relaunch()
+            if ok:
+                append_log("info", "tray", msg)
+                # 新进程即将接手，本进程要退出，否则会有两个实例
+                self._quit_for_integrity()
+                return
+            append_log("warn", "tray", "无法自动抬升完整性：%s" % msg)
+            # 记下来，等托盘真失败时一并提示用户
+            self._integrity_problem = integrity_fix.describe_failure(
+                native_tray.integrity_level(), native_tray.taskbar_integrity())
+        except Exception as e:
+            append_log("warn", "tray", "完整性自检失败（忽略）：%r" % (e,))
+
+    def _quit_for_integrity(self):
+        """已重启新实例，优雅退出当前进程。"""
+        try:
+            append_log("info", "app", "完整性重启成功，本进程退出。")
+        except Exception:
+            pass
+        try:
+            from PySide6.QtCore import QTimer
+
+            QTimer.singleShot(200, self.app.quit)
+        except Exception:
+            import os
+
+            os._exit(0)
 
     def _on_theme_changed(self, _palette=None):
         """ThemeController 广播：把新主题应用到所有窗口。
@@ -994,10 +1047,72 @@ class AppRuntime:
 
         self.tray.setToolTip("颜文字输入辅助器")
         self.tray.show()
+
+        # 延迟校验：Qt 的 `show()` **不保证**图标真的进了系统托盘。
+        #
+        # ## 为什么必须校验
+        #
+        # `QSystemTrayIcon.isVisible()` 只表示"我想显示"，不表示注册成功。
+        # `Shell_NotifyIcon(NIM_ADD)` 失败时 Qt 全程静默——用户看到的是
+        # "程序在跑、热键能用、但托盘没有图标"，且日志里一条线索都没有。
+        #
+        # 判据是 `geometry()`：真正注册成功的图标会被任务栏安排到某个
+        # 坐标，返回非零矩形；没注册上的恒为 (0,0,0,0)。
+        #
+        # 为什么延迟 1.5 秒：`show()` 后 Qt 还要等 `TaskbarCreated`
+        # 消息往返，立刻查必然还是 0。太晚则用户已经发现没有图标了。
+        QTimer.singleShot(1500, self._verify_tray_visible)
+
         # 插件 UI 能力所需的宿主回调（托盘通知）；托盘此刻才就绪
         self.plugins.set_ui_hooks(
             notify=lambda title, message, ms: self.tray.showMessage(
                 title, message, QSystemTrayIcon.MessageIcon.NoIcon, int(ms)))
+
+    def _verify_tray_visible(self):
+        """确认托盘图标真的注册上了；没有就用原生 API 补一个。
+
+        ## 为什么要走到这一步
+
+        正常机器上 Qt 那条路是好的，这个函数查完 `geometry()` 就直接返回，
+        零副作用。只有真出问题时才会往下走——而那种问题上一次的表现是
+        "用户完全无从判断"，连日志都没有。
+
+        ## 原生兜底只负责"图标出现"
+
+        右键菜单仍是 Qt 的（`GlassMenu`），不受影响：原生图标被点击时
+        我们主动弹出同一个 QMenu。这样外观和功能都不变。
+        """
+        try:
+            g = self.tray.geometry()
+            if g.width() > 0 or g.height() > 0:
+                return          # Qt 成功，什么都不做
+        except Exception:
+            pass
+
+        append_log("warn", "tray",
+                   "Qt 托盘未注册（geometry 为空），改用原生 Win32 托盘")
+
+        try:
+            from core.native_tray import NativeTray, explain_error
+        except Exception as e:
+            append_log("error", "tray", "无法加载原生托盘模块：%r" % (e,))
+            return
+
+        nt = NativeTray(tip="颜文字输入辅助器")
+        try:
+            nt.set_qicon(self.tray.icon())
+        except Exception:
+            pass
+
+        ok, err = nt.show()
+        if ok:
+            self._native_tray = nt      # 持有引用，防止被 GC
+            append_log("info", "tray", "原生托盘图标已注册（兜底生效）")
+        else:
+            append_log("error", "tray",
+                       "原生托盘也失败：%s（错误码 %r）。"
+                       "托盘图标将不可用，但热键与主功能不受影响。"
+                       % (explain_error(err), err))
 
     def _schedule_startup_hooks(self):
         """投递「欢迎更新」弹窗与插件 startup 事件（顺序敏感）。

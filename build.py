@@ -143,7 +143,33 @@ def assert_no_user_data():
               "请从 READONLY_DATA 里移除。")
 
 
-ARGS = [
+def build_args():
+    """拼出 PyInstaller 参数表。
+
+    ## ⚠ 为什么是函数而不是模块级常量
+
+    这里原先是 `ARGS = [...]`，在**模块导入时**就求值一次。
+
+    而其中一个条目指向 `build/data_schema.txt`——这个文件是由
+    `write_schema_marker()` 在**构建过程中**生成的。于是：
+
+        build/ 目录不存在（全新克隆 / 清理过）
+            → 导入 build.py 时就把它算进 ARGS
+            → 但那时文件还没生成
+            → PyInstaller 分析阶段报"源文件不存在"，构建立刻失败
+
+    而且**第一次跑能过、清理后再跑就失败**——因为第一次跑把
+    `build/data_schema.txt` 留下了，第二次恰好能用。
+    这种"跑过一次就好了"的 bug 最难查。
+
+    改成函数后，每次构建都重新求值，且 `_build_with()` 保证
+    先生成 marker 再调本函数。
+    """
+    # 兜底：万一有人直接调 build_args() 而没先跑 write_schema_marker()
+    if not os.path.isfile(SCHEMA_MARKER):
+        write_schema_marker()
+
+    return [
     "main.py",
     "--name", "KaomojiAssistant",
     "--onedir",
@@ -180,7 +206,186 @@ ARGS = [
     "--collect-submodules", "core",
     # 把项目根加入分析路径，确保 ui/core 等顶层包被定位
     "--paths", HERE,
-]
+    ]
+
+
+def verify_output(dist_dir=None):
+    """**构建后**验证产物里该有的文件确实都在。
+
+    ## 为什么必须有这一步
+
+    实测踩到的坑：某个 `--add-data` 的**源文件不存在**时，PyInstaller
+    **不报错，而是跳过它继续构建**。结果打出一个 `_internal\\data\\`
+    空目录的包——程序能启动，但颜文字库、情绪模型、主题预设全部读不到：
+
+        [data] 颜文字库读取失败：FileNotFoundError
+        '...\\_internal\\data\\kaomoji.json'
+
+    这种包比"构建失败"糟糕得多：
+
+        * 用户看到的是一个**能打开但功能残缺**的程序
+        * 错误在运行时才暴露，而且长得像"数据文件被删了"
+        * 构建终端里一路绿灯，没人会发现
+
+    所以：**宁可构建失败，也不要产出残缺的包**。
+
+    :return: 缺失项列表（空 = 通过）
+    :raises SystemExit: 有缺失时
+    """
+    dist_dir = dist_dir or os.path.join(HERE, "dist", _APP_NAME)
+    if not os.path.isdir(dist_dir):
+        raise SystemExit("构建产物目录不存在：%s" % dist_dir)
+
+    internal = os.path.join(dist_dir, "_internal")
+    if not os.path.isdir(internal):
+        raise SystemExit("产物缺少 _internal 目录：%s" % dist_dir)
+
+    missing = []
+
+    # 1) 主入口必须在
+    entry = os.path.join(dist_dir, _APP_NAME + ".exe")
+    if not os.path.isfile(entry):
+        missing.append("%s.exe（产物根目录）" % _APP_NAME)
+
+    # 2) 每个登记过的只读数据都要真的落进 _internal/data/
+    data_root = os.path.join(internal, "data")
+    for rel, desc in READONLY_DATA:
+        name = os.path.basename(rel)
+        p = os.path.join(data_root, name)
+        if not os.path.isfile(p):
+            missing.append("_internal/data/%s（%s）" % (name, desc))
+
+    # 3) schema 标记
+    if not os.path.isfile(os.path.join(data_root, "data_schema.txt")):
+        missing.append("_internal/data/data_schema.txt（更新交接用）")
+
+    # 4) 迁移器目录
+    mig = os.path.join(internal, "migrators")
+    if not os.path.isdir(mig):
+        missing.append("_internal/migrators/（旧数据升级必需）")
+    else:
+        for _frm, _to, module, _desc in _migration_steps():
+            if not os.path.isfile(os.path.join(mig, module + ".py")):
+                missing.append("_internal/migrators/%s.py" % module)
+
+    # 5) 图标字体（缺了界面全是豆腐块）
+    font = os.path.join(internal, "ui", "fonts",
+                        "FluentSystemIcons-Regular.ttf")
+    if not os.path.isfile(font):
+        missing.append("_internal/ui/fonts/FluentSystemIcons-Regular.ttf")
+
+    if missing:
+        raise SystemExit(
+            "构建产物**不完整**，这个包发出去会让用户看到功能残缺的程序：\n  "
+            + "\n  ".join(missing)
+            + "\n\n最常见的原因：某个 --add-data 的源文件不存在，"
+              "PyInstaller 会**静默跳过**它而不报错。\n"
+              "请检查 READONLY_DATA / migrators/ 是否齐全，然后重新构建。")
+
+    print("[build] 产物完整性校验通过（%d 项只读数据 + 迁移器 + 字体）"
+          % len(READONLY_DATA))
+    return []
+
+
+def clear_low_integrity(dist_dir=None):
+    """把产物的「低完整性」标签清掉（改回 Medium）。
+
+    ## 为什么必须做这一步
+
+    Windows 有一条容易被忽略的规则：
+
+        **进程的完整性级别，取自它要执行的 exe 文件的 Mandatory Label。**
+
+    `manifest` 里写 `level="asInvoker"` 只表示"继承父进程"，
+    但**文件系统上的低完整性标签优先级更高**——文件标了 Low，
+    启动出来的进程就必然是 Low，父进程是什么都没用。
+
+    ## 低完整性进程会坏什么
+
+    任务栏（explorer）运行在 **Medium**。Win32 的 UIPI 规则禁止
+    **低完整性进程向高完整性进程发窗口消息**，而托盘注册
+    （`Shell_NotifyIcon(NIM_ADD)`）正是"向任务栏发消息"。
+
+    结果：
+
+        Shell_NotifyIcon → FALSE
+        GetLastError()   → 5 (ACCESS_DENIED)
+        用户看到          → 程序在跑、热键能用、**托盘就是没有图标**
+
+    而 Qt 的 `QSystemTrayIcon.show()` 全程静默，连日志都没有。
+
+    ## 标签是怎么被染上的
+
+    创建文件的那个进程如果是 Low 完整性（比如在某些受限/沙箱终端里
+    构建），它写出来的**所有文件都会带上 `Mandatory Label\\Low`**。
+    这跟代码无关，是构建环境的问题——但产物会一路带着这个标签发出去。
+
+    所以在构建末尾统一清一次，是唯一稳妥的位置。
+
+    :return: 被修正的文件数
+    """
+    import subprocess
+    import sys as _sys
+
+    if _sys.platform != "win32":
+        return 0
+
+    dist_dir = dist_dir or os.path.join(HERE, "dist", _APP_NAME)
+    if not os.path.isdir(dist_dir):
+        return 0
+
+    # 只需要处理 exe：进程级别由"被执行的 exe"决定，
+    # _internal 里的 dll/pyd 继承进程令牌，不单独看标签。
+    # 但保险起见，把目录里所有 .exe/.dll 都过一遍——
+    # 某些系统钩子会读 dll 的标签，漏掉反而更麻烦。
+    targets = []
+    for root, _dirs, files in os.walk(dist_dir):
+        for fn in files:
+            if fn.lower().endswith((".exe", ".dll")):
+                targets.append(os.path.join(root, fn))
+
+    if not targets:
+        return 0
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    fixed = 0
+    failed = 0
+    for path in targets:
+        try:
+            r = subprocess.run(
+                ["icacls", path, "/setintegritylevel", "Medium"],
+                capture_output=True, text=True, creationflags=flags,
+            )
+            if r.returncode == 0:
+                fixed += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+
+    if failed:
+        print("[build] 警告：%d 个文件未能重置完整性标签"
+              "（可能是文件被占用）。下发前请手动执行：\n"
+              "  icacls \"<产物目录>\" /setintegritylevel Medium /T" % failed)
+    if fixed:
+        print("[build] 已清除低完整性标签：%d 个文件 → Medium" % fixed)
+    return fixed
+
+
+def _migration_steps():
+    global _MIGRATION_STEPS_CACHE
+    if _MIGRATION_STEPS_CACHE is not None:
+        return _MIGRATION_STEPS_CACHE
+    try:
+        import sys as _sys
+        if HERE not in _sys.path:
+            _sys.path.insert(0, HERE)
+        from core import schema_version as SV
+
+        _MIGRATION_STEPS_CACHE = tuple(SV.MIGRATION_STEPS)
+    except Exception:
+        _MIGRATION_STEPS_CACHE = ()
+    return _MIGRATION_STEPS_CACHE
 
 
 def assert_migrators_present():
@@ -239,6 +444,255 @@ def write_schema_marker():
         f.write(str(int(CURRENT_SCHEMA)))
     print("[build] 写入数据格式标记 data_schema.txt = %d" % CURRENT_SCHEMA)
     return SCHEMA_MARKER
+
+
+def _find_msvc():
+    """找 MSVC 的 cl.exe 和 vcvars64.bat；找不到返回 (None, None)。
+
+    ## 路径结构（VS 2022 BuildTools）
+
+        <VS根>/VC/Auxiliary/Build/vcvars64.bat
+        <VS根>/VC/Tools/MSVC/<版本>/bin/Hostx64/x64/cl.exe
+
+    从 cl.exe 往上数 5 层就是 <VS根>/VC：
+
+        cl.exe → x64(1) → Hostx64(2) → bin(3) → <版本>(4) → MSVC(5) → Tools
+        所以 <VS根>/VC = dirname(dirname(dirname(dirname(dirname(dirname(cl))))))
+        实际更稳的做法是从 cl.exe 一路找到含 'VC' 的那一层。
+    """
+    import glob as _glob
+
+    roots = []
+    for env in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(env, "")
+        if base:
+            roots.append(os.path.join(base, "Microsoft Visual Studio"))
+            roots.append(os.path.join(base, "Microsoft Visual Studio", "2022"))
+
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        pattern = os.path.join(root, "**", "MSVC", "*", "bin",
+                               "Hostx64", "x64", "cl.exe")
+        for cl in _glob.glob(pattern, recursive=True):
+            # 从 cl.exe 往上找 'VC' 这一层
+            d = os.path.dirname(cl)
+            for _ in range(8):
+                d = os.path.dirname(d)
+                if os.path.basename(d).lower() == "vc":
+                    vcvars = os.path.join(d, "Auxiliary", "Build",
+                                          "vcvars64.bat")
+                    if os.path.isfile(vcvars):
+                        return cl, vcvars
+                    break
+    return None, None
+
+
+def build_inject_dll(log=None):
+    """编译单实例注入 DLL（C 版，用 MSVC）。
+
+    ## 为什么需要这个 DLL
+
+    主程序是 PyInstaller 打包的。从"进程被创建"到"执行第一行 Python"
+    约 **1.3 秒**（实测 bootloader 1.29s + Python 导入 0.17s）。
+    这段时间进程已经存在，却没有任何我们的代码在跑——写在 Python 里的
+    单实例锁来不及生效，连点就会开出多个实例。
+
+    DLL 被注入到 exe 的**导入表**里，Windows 加载器会在
+    **入口点之前**加载它并调用 `DllMain`。这是最早能执行我们自己代码的时刻，
+    比 bootloader 还早。
+
+    ## 为什么不用改入口点 + shellcode
+
+    实测失败：PyInstaller 的 exe 开了 Control Flow Guard，
+    `jmp rax` 这类间接跳转会被拦截，进程以 `0xC0000409` 崩溃。
+
+    ## 编译失败怎么办
+
+    **不算致命**：退回"只有 Python 层锁"的状态（锁仍在 main.py 顶层，
+    能挡住绝大多数重复启动，只是在 bootloader 那 1.3 秒的窗口内
+    极快速连点仍可能多开）。所以这里只警告、不中止构建。
+    """
+    src_c = os.path.join(HERE, "launcher", "inject_module.c")
+    src_def = os.path.join(HERE, "launcher", "kaoji_inject.def")
+    out_dll = os.path.join(HERE, "launcher", "kaoji_inject.dll")
+
+    if not os.path.isfile(src_c):
+        _log(log, "警告：缺少 launcher/inject_module.c，跳过注入模块")
+        return None
+
+    cl, vcvars = _find_msvc()
+    if not cl:
+        _log(log, "警告：找不到 MSVC（cl.exe），跳过注入模块。"
+                  "连点仍可能多开（Python 层锁只能缩小窗口）")
+        return None
+
+    import subprocess
+
+    # 用 vcvars64 初始化环境后再编译。/utf-8 必须加：
+    # 源码里的中文注释是 UTF-8，而 MSVC 默认按 GBK 读，会直接语法错。
+    #
+    # ⚠ 这里**必须**用 shell=True + 传字符串，不能传列表：
+    #   `call "...vcvars64.bat" && cl ...` 里的 `&&` 是 cmd 语法，
+    #   传列表时 Python 会把整个字符串当成一个可执行文件名。
+    #
+    # ⚠ capture_output 必须显式指定 encoding="utf-8"。
+    #   cl.exe 的输出含中文（我们源码里的注释在错误信息里会被回显），
+    #   默认按 GBK 解码会抛 UnicodeDecodeError——而且它发生在读线程里，
+    #   异常被吞掉，外层只能看到"返回码 2、无输出"，完全查不到原因。
+    #   （core/migration.py 里也踩过同一个坑。）
+    # ⚠ 编译分两步：先用 vcvars64 导出环境，再用那个环境跑 cl。
+    #
+    # 为什么不写成 `call vcvars && cl ...` 一行：
+    #   实测在 Python 的 subprocess 里这样跑，cl 会报
+    #   `error D8018: 无法打开输出文件`——但**同样的命令在 PowerShell
+    #   里手动跑是成功的**。差别在于 subprocess 继承的环境变量不完整，
+    #   vcvars 设置 INCLUDE/LIB/PATH 的动作没能传达到 cl。
+    #   拆成"先导出、再套用"最稳，而且出错时能看到具体是哪一步。
+    workdir = os.path.dirname(out_dll)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    # 第一步：让 vcvars64 把环境打印出来
+    try:
+        r = subprocess.run(
+            'call "%s" >nul 2>&1 && set' % vcvars,
+            shell=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", creationflags=flags)
+    except Exception as e:
+        _log(log, "警告：初始化 MSVC 环境失败：%r" % (e,))
+        return None
+    if r.returncode != 0:
+        _log(log, "警告：vcvars64.bat 执行失败")
+        return None
+
+    env = dict(os.environ)
+    for line in (r.stdout or "").splitlines():
+        if "=" in line:
+            k, _sep, v = line.partition("=")
+            env[k.strip()] = v.strip()
+    env["PATH"] = env.get("PATH", "") + os.pathsep + os.path.dirname(cl)
+
+    # ⚠ 显式把临时目录指到一个**确定可写**的地方。
+    #
+    # cl 通过 TEMP/TMP 定位链接器响应文件。某些受限环境下
+    # `tempfile.gettempdir()` 会回退到工作区（甚至项目根），
+    # 而那个位置不一定对当前子进程可写 —— 于是：
+    #
+    #     error D8018: 无法创建链接器响应文件
+    #
+    # 这个错误既不提路径也不提权限，是本轮排查里最费时的一处。
+    # 直接新建一个目录并同时设给 TEMP/TMP，同时用作 cwd，万无一失。
+    import tempfile
+
+    workdir = tempfile.mkdtemp(prefix="kaoji_cl_")
+    env["TEMP"] = workdir
+    env["TMP"] = workdir
+
+    # 第二步：用准备好的环境调 cl
+    #
+    # ⚠ `cwd` 必须是**临时目录**，不能是项目目录。
+    #
+    # cl 会在**当前工作目录**写链接器响应文件（临时文件）。项目目录在
+    # 某些受限环境下不可写，于是报：
+    #
+    #     error D8018: 无法创建链接器响应文件
+    #
+    # 这个错误信息完全不提"权限/位置"，第一眼看起来像输出路径写错，
+    # 极容易往错误方向排查（我在这上面绕了很久）。
+    #
+    # 所有输入输出都用**绝对路径**，所以工作目录换成临时目录不影响结果。
+    cl_cmd = [cl, "/nologo", "/utf-8", "/O2", "/LD", "/MT", "/GS-",
+              "/Fe:" + out_dll, src_c,
+              "/link", "/INCREMENTAL:NO", "/DEF:" + src_def]
+    try:
+        r2 = subprocess.run(cl_cmd, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace",
+                            cwd=workdir, env=env, creationflags=flags)
+    except Exception as e:
+        _log(log, "警告：执行 cl.exe 失败：%r" % (e,))
+        return None
+    finally:
+        try:
+            import shutil as _sh
+            _sh.rmtree(workdir, ignore_errors=True)
+        except Exception:
+            pass
+
+    if r2.returncode != 0 or not os.path.isfile(out_dll):
+        detail = (r2.stdout or "") + (r2.stderr or "")
+        _log(log, "警告：注入模块编译失败（连点仍可能多开）：%s"
+              % detail.strip()[-400:])
+        return None
+
+    _log(log, "已编译单实例注入模块：%s（%d 字节）"
+              % (os.path.basename(out_dll), os.path.getsize(out_dll)))
+    return out_dll
+
+
+def stage_inject_dll(dist_dir=None, log=None):
+    """在产物 exe 的导入表里挂上注入 DLL，并把 DLL 复制到 exe 同目录。
+
+    ## 效果
+
+        用户双击         → 加载器先调 DLL 的 DllMain → 抢互斥体
+        抢到             → 正常启动主程序
+        已被占用         → 唤醒已有实例，本进程**在 bootloader 之前就退出**
+
+    第二个实例因此连 Python 都不加载，开销接近零。
+
+    ## 幂等
+
+    `inject_import()` 会检查导入表里有没有这个 DLL，重复调用直接跳过。
+
+    :return: 成功返回 True
+    """
+    dll = build_inject_dll(log)
+    if not dll:
+        return False
+
+    dist_dir = dist_dir or os.path.join(HERE, "dist", _APP_NAME)
+    exe = os.path.join(dist_dir, _APP_NAME + ".exe")
+    if not os.path.isfile(exe):
+        _log(log, "警告：找不到 %s，跳过注入" % exe)
+        return False
+
+    # DLL 必须和 exe 同目录（导入表里只写了文件名，加载器按搜索路径找）
+    dst_dll = os.path.join(dist_dir, os.path.basename(dll))
+    try:
+        import shutil
+        shutil.copy2(dll, dst_dll)
+    except Exception as e:
+        _log(log, "警告：复制注入模块失败：%s" % e)
+        return False
+
+    try:
+        import sys as _sys
+        if HERE not in _sys.path:
+            _sys.path.insert(0, HERE)
+        from tools import pe_import_inject
+
+        ok, msg = pe_import_inject.inject_import(exe)
+    except Exception as e:
+        _log(log, "警告：导入表注入失败（连点可能多开）：%r" % (e,))
+        return False
+
+    if not ok:
+        _log(log, "警告：导入表注入失败（连点可能多开）：%s" % msg)
+        return False
+
+    _log(log, "已注入单实例守护：%s" % msg)
+    return True
+
+
+def _log(log, msg):
+    """统一输出（build.py 里没有全局 logger）。"""
+    if log is not None:
+        try:
+            log(msg)
+            return
+        except Exception:
+            pass
+    print("[build] %s" % msg)
 
 
 def stage_packaged_installer():
@@ -412,12 +866,48 @@ def _build_with(version, notes):
     # 烘焙版本信息，供关于页与更新弹窗使用
     write_build_version(version=version, notes=notes)
     try:
-        code = PyInstaller.__main__.run(ARGS)
+        code = PyInstaller.__main__.run(build_args())
     finally:
         # 无论成功失败，打包结束后清除源码树里的临时构建文件，
         # 否则源码态程序会误读它而导致版本号被覆盖。
         _cleanup_build_version()
     if code == 0:
+        # ⚠ **产物完整性校验必须在打 zip 之前。**
+        #
+        # PyInstaller 遇到不存在的 --add-data 源会静默跳过，产出一个
+        # `_internal\data\` 空目录的坏包。这里拦住它——
+        # 宁可构建失败，也不要把坏包压成发布包发出去。
+        try:
+            verify_output()
+        except SystemExit:
+            print("[build] 产物不完整，已中止（不会生成发布包）")
+            raise
+        # 清除「低完整性」标签。
+        #
+        # ⚠ 必须在**打 zip 之前**：zip 里的文件会保留标签信息，
+        # 打完之后再改就没意义了（发布包里还是 Low）。
+        #
+        # 为什么重要：文件带 `Mandatory Label\Low` 时，启动的进程
+        # 必然是 Low 完整性，而任务栏是 Medium → UIPI 拒绝托盘注册
+        # （Shell_NotifyIcon 返回 ACCESS_DENIED=5），
+        # 表现为"程序能跑、热键能用、托盘就是没有图标"。
+        try:
+            clear_low_integrity()
+        except Exception as e:
+            print("[build] 清除完整性标签失败（可忽略，但托盘可能不显示）：%s" % e)
+        # 注入单实例守护 DLL（改导入表）。
+        #
+        # 这是唯一能在 bootloader 那 1.3 秒窗口内抢到锁的办法：
+        # Windows 加载器在**入口点之前**就会加载导入表里的 DLL 并调用
+        # 它的 DllMain。效果是第二个实例连 Python 都不加载就退出。
+        #
+        # ⚠ 必须在清除完整性标签**之后再做一次**：DLL 是刚编译出来的
+        # 新文件，同样可能带上 Low 标签。
+        try:
+            if stage_inject_dll():
+                clear_low_integrity()
+        except Exception as e:
+            print("[build] 注入单实例守护失败（连点可能多开）：%s" % e)
         # 打包成功 → 把包内安装器放到产物根（必须在**打 zip 之前**，
         # 否则发布包里就没有它，更新逻辑又退回老程序内置脚本）
         try:

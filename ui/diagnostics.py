@@ -101,6 +101,35 @@ def write_diag():
     lines.append("  噪声告警过滤    = 已拦下 %d 条 qt.text.font.db"
                  % MUTED_LOG_COUNT["n"])
 
+    # ---- 进程完整性级别 / 托盘可用性 ----
+    #
+    # ## 为什么要诊断这一项
+    #
+    # `Shell_NotifyIcon(NIM_ADD)` 返回 `ACCESS_DENIED`（错误码 5）时，
+    # 托盘图标**完全不出现**，而 Qt 和本程序都不会报任何错——
+    # 用户看到的是"程序在跑、热键能用、就是没有托盘"。
+    #
+    # 根因通常是：本进程完整性级别 **低于** 任务栏（explorer）。
+    # Windows 的 UIPI 禁止低完整性进程向高完整性进程发窗口消息，
+    # 而托盘注册正是"向任务栏发消息"。
+    #
+    # 正常情况两者都是 Medium。若本进程是 Low，就说明它被降权了
+    # （父进程是低完整性、或经由受限令牌启动）。
+    lines.append("")
+    lines.append("integrity / tray:")
+    try:
+        from core import native_tray
+
+        me = native_tray.integrity_level()
+        lines.append("  this process = %s" % me)
+        lines.append("  taskbar      = %s" % (native_tray.taskbar_integrity() or "?"))
+        ok_tray, code = native_tray.probe_register()
+        lines.append("  Shell_NotifyIcon = %s（%s）"
+                     % ("OK" if ok_tray else "FAILED",
+                        native_tray.explain_error(code)))
+    except Exception as e:
+        lines.append("  (检测失败：%r)" % (e,))
+
     ok = (not blank) and (not identical) and not err and not missing_kao
     lines.append("")
     lines.append("RESULT        = %s" % ("OK" if ok else "FAIL"))

@@ -541,10 +541,19 @@ def test_build_packages_all_readonly_data():
             "build.py 的 READONLY_DATA 没登记 %r——\n"
             "打包后的 exe 会缺这个文件，而源码运行看不出问题。" % (need,))
 
-    args = getattr(mod, "ARGS", [])
+    # 参数表现在由 uild_args() 生成，不再有模块级 ARGS 常量。
+    #
+    # 为什么改：ARGS 在模块**导入时**求值一次，而其中一项指向
+    # uild/data_schema.txt —— 那是构建过程中才生成的文件。
+    # 全新克隆（或清理过 build 目录）时，导入期算出的 ARGS 指向不存在的
+    # 路径，PyInstaller 会**静默跳过**它，打出一个 _internal\data\
+    # 为空的坏包：程序能启动，但颜文字库读不出来。
+    # 改成函数后每次构建重新求值，且函数内部会先确保该文件存在。
+    args = (mod.build_args() if hasattr(mod, "build_args")
+            else getattr(mod, "ARGS", []))
     n_add = sum(1 for a in args if a == "--add-data")
     assert n_add >= len(listed), (
-        "build.py 的 ARGS 只生成了 %d 条 --add-data，但清单里有 %d 项"
+        "build.py 只生成了 %d 条 --add-data，但清单里有 %d 项"
         % (n_add, len(listed)))
 
 

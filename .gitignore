@@ -39,11 +39,29 @@ ptrun*/
 build/
 dist/
 *.spec
-# 验证更新时产生的临时构建产物（tools/verify_update.py 用）
-_dist_v*/
-_work_v*/
+
+# 验证/调试期间临时构建的产物目录。
+# 这些都是 `build_args() + --distpath _dist_xxx` 的产物，
+# 只用于对比测试，绝不该入库（每个几百 MB）。
+_dist_*/
+_work_*/
+_mini*/
+
+# 更新验证产生的临时目录（tools/verify_update.py 用）
 updverify_*/
 legacycheck_*/
+
+# 单实例启动器的编译产物（build.py 每次构建重新编译）
+launcher/Launcher.exe
+
+# 调试用的一次性脚本与截图（随手写成 _xxx.py / _xxx.png 验证完就该删）
+_*.py
+_*.txt
+_*.png
+
+# 构建期写入的 handler 目录（KaomojiUpdate 在 %TEMP% 下，但某些环境会落到项目根）
+KaomojiUpdate/
+
 # 打包时自动生成的图标（build.py 每次构建都会重新生成）
 app.ico
 # 构建期由 build.py 写入的 commit 短哈希（供打包态版本号回退）
@@ -70,3 +88,9 @@ update_selftest.txt
 # 等于把开发者的使用记录分发给每个用户。详见 build.py 的 FORBIDDEN_DATA。
 data/rank_net.json
 data/user_theme.json
+
+# ��ʵ��ע��ģ��ı�����build.py ÿ�ι������±��룩
+launcher/*.obj
+launcher/*.lib
+launcher/*.exp
+launcher/*.dll

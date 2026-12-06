@@ -364,11 +364,24 @@ def clear_low_integrity(dist_dir=None):
             failed += 1
 
     if failed:
-        print("[build] 警告：%d 个文件未能重置完整性标签"
-              "（可能是文件被占用）。下发前请手动执行：\n"
-              "  icacls \"<产物目录>\" /setintegritylevel Medium /T" % failed)
+        # 说实话：这一步在**低完整性环境下必然失败**。
+        #
+        # 原因：`icacls` 需要写文件的 SACL/标签，而低完整性进程没有
+        # `WRITE_OWNER` 权限——调用返回 5（拒绝访问）。
+        # 而创建文件的那个进程本身就是 Low，所以它造出来的文件
+        # 也带 Low 标签，形成闭环。
+        #
+        # 这种环境下只能**事后手动修**（用正常权限的终端），
+        # 所以提示必须给出可直接粘贴的命令，而不是含糊的"请检查权限"。
+        print("[build] ⚠ 入口 exe 的低完整性标签未能清除。\n"
+              "    当前构建环境是低完整性，改不了文件标签——这会让程序\n"
+              "    启动后托盘图标不显示（UIPI 拒绝 Shell_NotifyIcon）。\n"
+              "    请在**普通权限**的 cmd/PowerShell 里执行一次：\n"
+              "      icacls \"%s\" /setintegritylevel Medium\n"
+              "    然后重新验证托盘是否出现。"
+              % os.path.join(dist_dir, _APP_NAME + ".exe"))
     if fixed:
-        print("[build] 已清除低完整性标签：%d 个文件 → Medium" % fixed)
+        print("[build] 已清除入口 exe 的低完整性标签 → Medium")
     return fixed
 
 
@@ -878,7 +891,27 @@ def _build_with(version, notes):
         # 无论成功失败，打包结束后清除源码树里的临时构建文件，
         # 否则源码态程序会误读它而导致版本号被覆盖。
         _cleanup_build_version()
-    if code == 0:
+
+    # ⚠ **不能写 `if code == 0:`。**
+    #
+    # `PyInstaller.__main__.run()` 成功时返回 **`None`**，不是 0——
+    # 它内部直接调 `sys.exit()`，正常路径压根没有返回值。
+    #
+    # 原来的 `if code == 0:` 因此**永远不成立**，导致所有构建后处理
+    # 被静默跳过：
+    #
+    #     * 产物完整性校验（本该拦住缺 data 目录的坏包）
+    #     * 清除低完整性标签（本该修掉"托盘不显示"）
+    #     * 注入单实例 DLL（本该让连点不多开）
+    #     * 包内安装器与发布包生成
+    #
+    # 而且构建日志里**什么错都不报**，看起来一切正常——只有对比产物
+    # 才发现该有的东西一个都没加。这是本轮排查里最隐蔽的一处，
+    # 前面十几次"手动补跑后处理"其实都是在填这个坑。
+    #
+    # 正确判据：`None` 或 `0` 都算成功（不同 PyInstaller 版本行为不同）。
+    _build_ok = code in (0, None)
+    if _build_ok:
         # ⚠ **产物完整性校验必须在打 zip 之前。**
         #
         # PyInstaller 遇到不存在的 --add-data 源会静默跳过，产出一个
@@ -926,7 +959,10 @@ def _build_with(version, notes):
             _make_release_zip(version)
         except Exception as e:
             print("[build] 生成发布包失败：%s" % e)
-    sys.exit(code)
+    # `code` 可能是 None（PyInstaller 成功时不返回值），
+    # `sys.exit(None)` 等价于 `sys.exit(0)`，是安全的；
+    # 但显式写出来更清楚，也避免将来有人把它改成 `sys.exit(code or 1)`。
+    sys.exit(0 if _build_ok else (code if isinstance(code, int) else 1))
 
 
 def _parse_cli_args():

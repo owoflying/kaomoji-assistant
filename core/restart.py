@@ -32,18 +32,33 @@ def restart_with_update_popup():
 
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    # ⚠ 必须先声明"交接"，再启动新进程。
+    # ⚠⚠ 必须先签发交接令牌，再启动新进程。
     #
-    # 单实例锁（core/single_instance.py）在编译态会拦截多开。这里是
-    # **程序自己重启自己**，新进程起来时旧进程还没退出——不打标记的
-    # 话，新进程会判定"已有实例在运行"而自杀，表现为"模拟升级后
-    # 程序不见了"。
+    # 这里是**程序自己重启自己**：新进程起来时旧进程还没退出，
+    # **仍然持有单实例互斥体**。注入 DLL 看到锁被占，会把它当成
+    # 用户的重复启动：弹窗 + ExitProcess。
+    #
+    # 令牌是 DLL 认出"这是程序自己在重启"的唯一凭据：
+    #
+    #     重启前写令牌到交接文件
+    #     → 命令行带上同一个令牌
+    #     → DLL 比对两者，相等才放行
+    #
+    # ⚠ 不能用 try/except 包一下就完事：旧代码调的是
+    #   `single_instance.handoff()`（写时间戳），那个机制已被令牌取代。
+    #   旧调用点靠 `except: pass` 吞掉了 AttributeError，
+    #   于是**功能静默坏掉**——模拟升级后程序不见了。
     try:
         from core import single_instance
 
-        single_instance.handoff()
-    except Exception:
-        pass
+        args = args[:1] + single_instance.args_with_token(args[1:])
+    except Exception as e:
+        # 拿不到令牌就**不重启**：新进程必然被 DLL 拦下，
+        # 用户会看到"升级后程序没了"。不如把错误报出来。
+        import sys as _sys
+
+        _sys.stderr.write("无法签发交接令牌，重启已取消：%r\n" % (e,))
+        return
 
     try:
         subprocess.Popen(args, env=env, creationflags=flags)

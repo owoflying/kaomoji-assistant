@@ -183,29 +183,59 @@ def _quote_args(args):
     return " ".join(out)
 
 def spawn_with_guard(args=None):
-    """以提权方式启动新实例，并把"防循环标记"通过环境变量传过去。
+    """以提权方式启动新实例，并把"防循环标记"通过命令行传过去。
 
-    ShellExecuteW 无法直接传环境变量，所以采用一个折中方案：
-    在命令行里追加一个 `--elevated-by-app` 标记参数，由 `main.py`
-    解析后调用 `mark_guarded()`。这样既能防循环，又不需要改动
-    ShellExecute 的调用方式。
+    ## 两个必须携带的标记，少一个都会出问题
 
-    ## ⚠ 还要标记"实例交接"
+    ### 1. `--elevated-by-app`（防循环）
 
-    单实例锁（`core/single_instance.py`）在编译态拦截多开。提权是
-    **启动一个新进程、然后旧进程退出**——新进程起来时旧进程还活着，
-    不标记交接的话新进程会被判定"已有实例在运行"而自杀，
-    **UIA 提权功能直接失效**。
+    提权后的新进程如果再申请提权，会无限弹 UAC。这个标记让
+    `main.py` 调 `mark_guarded()`，下一轮不再申请。
 
-    所以这里启动前必须先 `handoff()`。
+    ### 2. `--instance-token=xxx`（交接令牌）
+
+    提权是"启动新进程、旧进程退出"。新进程起来时旧进程还活着、
+    **仍然持有单实例互斥体**——注入 DLL 会把它当成用户的重复启动：
+
+        弹窗"程序已在运行" + ExitProcess
+
+    表现为"UIA 提权点了没用，程序自己消失了"。
+
+    令牌让 DLL 认出"这是程序自己在重启"：
+
+        重启前写令牌到交接文件
+        → 命令行带上同一个令牌
+        → DLL 比对两者，相等就放行
+
+    ⚠ **两个标记缺一不可，而且都必须在启动新进程之前准备好。**
+      之前这里调的是 `single_instance.handoff()`（写时间戳），
+      那个机制已被令牌取代——旧调用点靠 `try/except` 吞掉了
+      `AttributeError`，于是**静默失效**：提权后新进程被 Docker 拦下。
+      这种"异常被吞掉、功能悄悄坏掉"的模式要特别警惕。
+
+    ## 为什么用 ShellExecuteW
+
+    提权必须走 `runas` 动词，而它只能通过 `ShellExecuteW` 调用
+    （`CreateProcess` 无法指定提权）。也正因如此，参数只能拼成
+    一个命令行字符串，不能像 `Popen` 那样传列表。
     """
     a = list(args if args is not None else sys.argv[1:])
     if "--elevated-by-app" not in a:
         a.append("--elevated-by-app")
+
+    # 签发交接令牌：新进程靠它通过 DLL 的单实例检查。
+    #
+    # 拿不到令牌就**不启动**：新进程必然被 DLL 拦下，
+    # 用户会看到"提权后程序不见了"，比不启动更糟。
     try:
         from core import single_instance
 
-        single_instance.handoff()
-    except Exception:
-        pass
+        a = single_instance.args_with_token(a)
+    except Exception as e:
+        import sys as _sys
+
+        _sys.stderr.write("提权前无法签发交接令牌，已中止：%r\n" % (e,))
+        return ElevateResult(started=False,
+                                message="无法准备实例交接令牌，提权已取消")
+
     return request_elevation(a)

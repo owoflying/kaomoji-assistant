@@ -362,6 +362,12 @@ def build_script(install_path, exe_file, staging_dir=None):
     a('set "INS=' + ip + '"')
     a('set "STAGE=' + (staging_dir or "") + '"')
     a('set "EXE=' + exe + '"')
+    # 交接令牌：更新后由本脚本拉起新程序，此时旧进程可能还没退出、
+    # 仍持有单实例互斥体。带令牌则注入 DLL 认出"这是自己的重启链"并放行；
+    # 不带会被当成用户的重复启动，弹窗后退出，表现为"更新完程序打不开"。
+    a('set "TOKARG="')
+    a('if not "%KAOMOJI_INSTANCE_TOKEN%"=="" '
+      'set "TOKARG=--instance-token=%KAOMOJI_INSTANCE_TOKEN%"')
     a('set "LOG=' + LOGP + '"')
     # 更新结果：SUCCESS / ROLLBACK_OK / ROLLBACK_FAILED
     # 在 endlocal 之后按它决定是否写失败标记
@@ -437,7 +443,7 @@ def build_script(install_path, exe_file, staging_dir=None):
     # ---------------- 5. 启动新版（不检测进程） ----------------
     a("rem ---- 5. start new version ----")
     a('echo [%DATE% %TIME%] starting >> ' + P(LOGP))
-    a('start "" ' + P("%INS%", "%EXE%"))
+    a('start "" ' + P("%INS%", "%EXE%") + ' %TOKARG%')
     a('echo [%DATE% %TIME%] started >> ' + P(LOGP))
     a("goto cleanup")
     a("")
@@ -478,7 +484,7 @@ def build_script(install_path, exe_file, staging_dir=None):
       + P("%INS%", "_internal") + ' goto rollback_failed')
     a('echo [%DATE% %TIME%] rollback ok >> ' + P(LOGP))
     # 失败标记统一在 endlocal 之后写（见下方说明），这里只记结果
-    a('start "" ' + P("%INS%", "%EXE%"))
+    a('start "" ' + P("%INS%", "%EXE%") + ' %TOKARG%')
     a("goto exit_norestart")
     a("")
 
@@ -643,16 +649,29 @@ def launch_installer(staging_dir, log=None):
             # 非 Windows 或旧 Python：退化为 DETACHED
             flags = getattr(subprocess, "DETACHED_PROCESS", 0)
 
-        # ⚠ 更新脚本会把主程序重新拉起来，而那时本进程可能还没退出。
-        # 单实例锁（core/single_instance.py）在编译态会拦截多开——
-        # 不标记交接的话，更新后新进程会被判定"已有实例"而自杀，
-        # 表现就是"更新完程序打不开了"。
+        # ⚠⚠ 更新路径的交接最复杂：新程序是由**批处理脚本**拉起的，
+        #   不是我们直接 Popen。所以令牌必须同时把两件事做到：
+        #
+        #     1. 写进交接文件（DLL 会读）
+        #     2. **通知脚本把它拼进启动命令行**（环境变量
+        #        KAOMOJI_INSTANCE_TOKEN，包内安装器会读）
+        #
+        # 只写文件不告诉脚本 → 新程序命令行没有令牌
+        #                        → DLL 比对失败 → 弹窗 + 退出
+        #                        → 用户看到"更新完程序打不开了"
+        #
+        # ⚠ 不能像旧代码那样用 try/except 包一下就完事——旧接口
+        #   `handoff()` 已被令牌取代，异常被吞掉后功能**静默坏掉**。
         try:
             from core import single_instance
 
-            single_instance.handoff()
-        except Exception:
-            pass
+            _token = single_instance.new_token()
+            if not single_instance.write_token(_token):
+                raise RuntimeError("无法写入交接令牌文件")
+        except Exception as e:
+            # 拿不到令牌就**不启动安装脚本**：
+            # 否则更新会把程序换掉但新程序起不来，比不更新更糟。
+            raise InstallError("无法准备实例交接令牌，更新已中止：%r" % (e,))
 
         subprocess.Popen(
             ["cmd.exe", "/c", script_path],
@@ -665,7 +684,11 @@ def launch_installer(staging_dir, log=None):
             env=dict(os.environ,
                      KAOMOJI_INSTALL_DIR=d,
                      KAOMOJI_STAGING_DIR=staging_dir,
-                     KAOMOJI_EXE_NAME=exe_name() or ""),
+                     KAOMOJI_EXE_NAME=exe_name() or "",
+                     # 交接令牌：包内安装器会把它拼进启动命令行。
+                     # 旧版（不认识这个变量的）不会拼，新程序会被 DLL 拦下——
+                     # 但那种情况下旧版本本来也没有 DLL，所以不会出问题。
+                     KAOMOJI_INSTANCE_TOKEN=_token),
             # 不继承任何句柄：确保脚本与主程序完全脱钩，
             # 主程序退出后脚本还能继续跑
             stdin=subprocess.DEVNULL,

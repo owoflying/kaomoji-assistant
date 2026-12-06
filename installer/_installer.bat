@@ -30,6 +30,16 @@ chcp 65001 >nul 2>&1
 set "INS=%KAOMOJI_INSTALL_DIR%"
 set "STAGE=%KAOMOJI_STAGING_DIR%"
 set "EXE=%KAOMOJI_EXE_NAME%"
+
+rem 交接令牌：更新后的新程序由本脚本拉起。旧进程此时可能还没完全退出，
+rem 仍持有单实例互斥体 —— 注入 DLL 会把它当成"用户的重复启动"，
+rem 弹窗后直接退出，表现为"更新完程序打不开"。
+rem 带令牌则 DLL 认出"这是自己的重启链"，放行。
+rem
+rem 令牌本身由 core/updater_install.py 写进交接文件（DLL 会读），
+rem 这里只负责把它拼进启动命令行。
+set "TOKARG="
+if not "%KAOMOJI_INSTANCE_TOKEN%"=="" set "TOKARG=--instance-token=%KAOMOJI_INSTANCE_TOKEN%"
 set "LOGDIR=%TEMP%\KaomojiUpdate"
 set "LOG=%LOGDIR%\update_log.txt"
 
@@ -88,7 +98,7 @@ rem 老脚本是"先启动、再清理"，导致新进程启动后有一小段�
 rem 安装目录里还留着 .old 文件（占空间，且下次更新会撞名）。
 if "%HAS_OLD_INT%"=="1" rd /S /Q "%INS%\_internal.old" >nul 2>&1
 if "%HAS_OLD_EXE%"=="1" del /F /Q "%INS%\%EXE%.old" >nul 2>&1
-start "" "%INS%\%EXE%"
+start "" "%INS%\%EXE%" %TOKARG%
 echo [%DATE% %TIME%] update done >> "%LOG%"
 goto cleanup
 
@@ -117,7 +127,7 @@ if "%HAS_OLD_EXE%"=="1" (
 if not exist "%INS%\%EXE%" goto rollback_failed
 if "%HAS_OLD_INT%"=="1" if not exist "%INS%\_internal" goto rollback_failed
 echo [%DATE% %TIME%] rollback ok >> "%LOG%"
-start "" "%INS%\%EXE%"
+start "" "%INS%\%EXE%" %TOKARG%
 goto exit_norestart
 
 :rollback_failed

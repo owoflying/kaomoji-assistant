@@ -284,20 +284,6 @@ class NativeTray:
         self.visible = bool(ok)
         return bool(ok), err
 
-    def update_tip(self, tip):
-        """改提示文字（已注册时用 NIM_MODIFY 原地更新）。"""
-        if not self.visible:
-            return False
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-        nid = _NOTIFYICONDATA()
-        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATA)
-        nid.hWnd = self._hwnd
-        nid.uID = TRAY_UID
-        nid.uFlags = NIF_TIP
-        nid.szTip = (tip or "")[:127]
-        self._tip = tip or ""
-        return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
-
     def hide(self):
         """注销托盘图标。"""
         if not self._hwnd:
@@ -310,13 +296,6 @@ class NativeTray:
         ok = shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
         self.visible = False
         return bool(ok)
-
-
-def is_usable():
-    """当前环境能否用原生托盘（仅 Windows）。"""
-    import sys
-
-    return sys.platform == "win32"
 
 
 #: 完整性级别 RID → 名字

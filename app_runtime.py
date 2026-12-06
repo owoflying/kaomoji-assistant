@@ -1200,7 +1200,24 @@ class AppRuntime:
             self._keep_alive_without_tray()
             return
 
-        nt = NativeTray(tip="颜文字输入辅助器")
+        # 原生图标要接上点击回调，否则它是个"看得见但点不动"的图标——
+        # 那比没有图标更让人困惑。
+        #
+        # 右键 → 弹出与 Qt 托盘完全相同的 GlassMenu（外观、功能都不变）；
+        # 左键 → 唤起候选条，和 Qt 托盘的双击行为一致。
+        #
+        # ## 为什么回调里要自己算菜单位置
+        #
+        # `QMenu.popup()` 需要屏幕坐标。原生托盘的回调只给 HWND 和鼠标
+        # 消息，没有坐标信息，所以要 `GetCursorPos` 现取——
+        # 用户点图标时光标就在图标上，这个位置正好是菜单该出现的地方。
+        def _on_native_click(hwnd, event):
+            try:
+                self._show_tray_menu_at_cursor()
+            except Exception as e:
+                append_log("warn", "tray", "原生托盘菜单弹出失败：%r" % (e,))
+
+        nt = NativeTray(tip="颜文字输入辅助器", on_click=_on_native_click)
         try:
             nt.set_qicon(self.tray.icon())
         except Exception:
@@ -1221,6 +1238,45 @@ class AppRuntime:
             #   否则 Qt 会认为"没有窗口也没有托盘"，立刻退出——
             #   用户看到的就是"双击闪一下就没"。
             self._keep_alive_without_tray()
+
+    def _show_tray_menu_at_cursor(self):
+        """在光标位置弹出托盘菜单（原生托盘点击时用）。
+
+        ## 为什么要自己取坐标
+
+        Qt 的 `QSystemTrayIcon` 在弹出 `contextMenu` 时会自动算位置；
+        但原生托盘走的是自己注册的 Win32 回调，那里拿不到这个信息。
+
+        用 `GetCursorPos` 现取——用户点击图标时光标必然在图标上，
+        这个位置正好就是菜单该出现的地方。
+
+        ## 为什么菜单要复用 `self.menu`
+
+        托盘菜单是 `GlassMenu`（自绘玻璃底 + 主题跟随），外观已经调好。
+        如果为了原生兜底另做一个菜单，两套外观迟早不一致。
+        复用同一个对象，两条路径的观感完全相同。
+        """
+        if getattr(self, "menu", None) is None:
+            return
+
+        try:
+            import ctypes
+            from ctypes import wintypes
+            from PySide6.QtCore import QPoint
+
+            pt = wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+
+            # 菜单弹出前先刷一次外观（右键场景本来由 aboutToShow 负责，
+            # 但 popup() 不一定会触发它，这里显式调一次保证观感一致）
+            try:
+                self._refresh_tray_menu()
+            except Exception:
+                pass
+
+            self.menu.popup(QPoint(pt.x, pt.y))
+        except Exception as e:
+            append_log("warn", "tray", "托盘菜单定位失败：%r" % (e,))
 
     def _schedule_startup_hooks(self):
         """投递「欢迎更新」弹窗与插件 startup 事件（顺序敏感）。

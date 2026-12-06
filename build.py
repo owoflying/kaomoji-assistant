@@ -372,6 +372,10 @@ def clear_low_integrity(dist_dir=None):
     return fixed
 
 
+#: 迁移步骤表的缓存（避免多次 import core.schema_version）
+_MIGRATION_STEPS_CACHE = None
+
+
 def _migration_steps():
     global _MIGRATION_STEPS_CACHE
     if _MIGRATION_STEPS_CACHE is not None:

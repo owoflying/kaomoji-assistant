@@ -186,6 +186,7 @@ class DevEventBus(QObject):
     def log(self, level, source, message):
         self.event.emit(level, source, message)
 
+
 class AppRuntime:
     """持有全部运行期组件，并负责它们之间的信号接线与配置应用。"""
 
@@ -283,19 +284,29 @@ class AppRuntime:
         uia_elevation.ensure_uiaccess(self.config, append_log)
 
     def _ensure_integrity_at_startup(self):
-        """检测到完整性低于任务栏时，重启自身以期拿到正常级别。
+        """检测到完整性低于任务栏时，尝试重启自身以拿到正常级别。
 
-        ## 为什么要单独做这一步
+        ## 要解决什么
 
-        `Shell_NotifyIcon` 返回 `ACCESS_DENIED` 时托盘完全隐身，
-        而 Qt 不报错——用户只会看到"程序在跑、热键能用、就是没有图标"。
-        能提前判断出"必然失败"，就应该在**建托盘之前**处理掉。
+        `Shell_NotifyIcon` 返回 `ACCESS_DENIED` 时托盘完全隐身，而 Qt 不报错
+        ——用户只看到"程序在跑、热键能用、就是没有图标"。能提前判断出
+        "必然失败"，就该在建托盘之前处理。
 
-        ## 为什么只重启一次
+        ## ⚠ 抬升失败时**绝不能退出程序**
 
-        进程完整性由「exe 文件的 Mandatory Label」决定。
-        文件标签是 Low 时，普通重启拿到的还是 Low，再重启也没用。
-        所以只试一次，失败就提示用户手动处理（见 `describe_failure`）。
+        最初的实现是"重启成功就退出当前进程"。但一旦重启本身有问题
+        （新进程拿不到交接令牌、或被注入 DLL 当成重复启动拦下），
+        结果就是**两个进程都退出**——程序彻底打不开。
+
+        实测就踩到了：程序构造完 `AppRuntime`、还没进事件循环就退出了，
+        用户看到的是"双击闪一下就没了"。
+
+        现在的原则：
+
+            重启成功 → 当前进程退出，交给新进程（正常交接）
+            重启失败 → **继续启动**，只是没有托盘图标
+
+        托盘图标不是核心功能。为了它让程序打不开，是本末倒置。
         """
         try:
             from core import integrity_fix, native_tray
@@ -304,16 +315,22 @@ class AppRuntime:
             if not bad:
                 return
             append_log("warn", "tray", "检测到降权：%s" % why)
+
+            # 先记下问题描述：万一不能重启，托盘真失败时还要用它提示用户
+            self._integrity_problem = integrity_fix.describe_failure(
+                native_tray.integrity_level(), native_tray.taskbar_integrity())
+
             ok, msg = integrity_fix.relaunch()
             if ok:
                 append_log("info", "tray", msg)
-                # 新进程即将接手，本进程要退出，否则会有两个实例
+                # 新进程即将接手，本进程退出。这是**唯一**允许主动退出的路径。
                 self._quit_for_integrity()
                 return
-            append_log("warn", "tray", "无法自动抬升完整性：%s" % msg)
-            # 记下来，等托盘真失败时一并提示用户
-            self._integrity_problem = integrity_fix.describe_failure(
-                native_tray.integrity_level(), native_tray.taskbar_integrity())
+
+            # 走不到重启：降级继续运行，托盘不可用但主功能正常
+            append_log("warn", "tray",
+                       "无法自动抬升完整性（%s），继续启动但托盘图标不可用。"
+                       % msg)
         except Exception as e:
             append_log("warn", "tray", "完整性自检失败（忽略）：%r" % (e,))
 
@@ -1059,14 +1076,95 @@ class AppRuntime:
         # 判据是 `geometry()`：真正注册成功的图标会被任务栏安排到某个
         # 坐标，返回非零矩形；没注册上的恒为 (0,0,0,0)。
         #
-        # 为什么延迟 1.5 秒：`show()` 后 Qt 还要等 `TaskbarCreated`
-        # 消息往返，立刻查必然还是 0。太晚则用户已经发现没有图标了。
-        QTimer.singleShot(1500, self._verify_tray_visible)
+        # ## ⚠ 但不能等到 1.5 秒
+        #
+        # 实测：托盘注册失败时，Qt 认为"没有窗口也没有托盘"，
+        # 事件循环在 **0.1 秒** 就返回了——1.5 秒后才跑的校验永远等不到。
+        #
+        # 所以保活窗口必须**先于事件循环**建好。这里在建托盘的同时
+        # 就挂一个一次性的保活窗口，然后在下一个事件循环周期立刻判断：
+        # 托盘正常 → 拆掉保活窗口；托盘失败 → 留着它让程序活下去。
+        self._keep_alive_pending_tray()
+        QTimer.singleShot(0, self._verify_tray_visible)
 
         # 插件 UI 能力所需的宿主回调（托盘通知）；托盘此刻才就绪
         self.plugins.set_ui_hooks(
             notify=lambda title, message, ms: self.tray.showMessage(
                 title, message, QSystemTrayIcon.MessageIcon.NoIcon, int(ms)))
+
+    def _keep_alive_pending_tray(self):
+        """先挂一个隐藏窗口，等托盘校验结果决定是否拆掉。
+
+        ## 为什么必须"提前挂"
+
+        `QApplication` 的默认退出条件是"没有可见顶层窗口"。托盘程序启动时
+        不显示主窗口（要按热键才弹），**唯一存活依据就是托盘图标**。
+
+        托盘注册失败时（实测：进程完整性低于任务栏 → `Shell_NotifyIcon`
+        返回 `ACCESS_DENIED`），Qt 看到"没有窗口也没有托盘"，
+        事件循环**立刻返回**：
+
+            exec-returned code=0 elapsed=0.10s
+
+        用户观感就是"双击闪一下就没"。
+
+        但如果等到校验完再补窗口，那时事件循环早就退出了——实测把校验
+        延迟 1.5 秒，程序 0.1 秒就没了，校验代码根本没机会跑。
+
+        所以顺序必须是：
+
+            建托盘 → **立刻挂保活窗口** → 下一个事件循环周期校验
+                   → 托盘正常 → 拆掉保活窗口
+                   → 托盘失败 → 留着它
+
+        ## 保活窗口为什么用户看不见
+
+        `WA_DontShowOnScreen`：不渲染、不进任务栏、Alt+Tab 也不出现，
+        但对 Qt 来说它是一个合法的顶层窗口，足以让事件循环不退出。
+        """
+        try:
+            from PySide6.QtCore import Qt as _Qt
+            from PySide6.QtWidgets import QWidget
+
+            w = QWidget()
+            w.setAttribute(_Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            w.setWindowTitle("KaomojiAssistantKeepAlive")
+            w.resize(1, 1)
+            w.show()
+            self._keepalive_window = w
+        except Exception as e:
+            append_log("warn", "tray", "无法创建保活窗口：%r" % (e,))
+
+    def _drop_keepalive(self):
+        """托盘确认可用，拆掉保活窗口（它只是为了撑住事件循环）。"""
+        w = getattr(self, "_keepalive_window", None)
+        self._keepalive_window = None
+        if w is None:
+            return
+        try:
+            w.hide()
+            w.deleteLater()
+        except Exception:
+            pass
+
+    def _keep_alive_without_tray(self):
+        """托盘确认不可用：**保留**保活窗口，让程序继续跑。
+
+        保留的是 `_keep_alive_pending_tray()` 已经建好的那个窗口；
+        若那时创建失败，这里再补一次。
+
+        托盘图标不是核心功能——热键、插件、数据处理都不依赖它。
+        为了一个图标让程序打不开，是本末倒置。
+        """
+        if getattr(self, "_keepalive_window", None) is not None:
+            append_log("warn", "tray",
+                       "托盘不可用，保活窗口继续维持程序运行，"
+                       "热键与主功能不受影响。")
+            return
+        self._keep_alive_pending_tray()
+        if getattr(self, "_keepalive_window", None) is not None:
+            append_log("warn", "tray",
+                       "托盘不可用，已补建保活窗口，热键与主功能不受影响。")
 
     def _verify_tray_visible(self):
         """确认托盘图标真的注册上了；没有就用原生 API 补一个。
@@ -1085,7 +1183,9 @@ class AppRuntime:
         try:
             g = self.tray.geometry()
             if g.width() > 0 or g.height() > 0:
-                return          # Qt 成功，什么都不做
+                # Qt 托盘正常，拆掉为撑事件循环而挂的保活窗口
+                self._drop_keepalive()
+                return
         except Exception:
             pass
 
@@ -1096,6 +1196,8 @@ class AppRuntime:
             from core.native_tray import NativeTray, explain_error
         except Exception as e:
             append_log("error", "tray", "无法加载原生托盘模块：%r" % (e,))
+            # 连兜底模块都没有 → 同样需要保活，否则事件循环会立刻退出
+            self._keep_alive_without_tray()
             return
 
         nt = NativeTray(tip="颜文字输入辅助器")
@@ -1108,11 +1210,17 @@ class AppRuntime:
         if ok:
             self._native_tray = nt      # 持有引用，防止被 GC
             append_log("info", "tray", "原生托盘图标已注册（兜底生效）")
+            # 原生图标撑住了，保活窗口不再需要
+            self._drop_keepalive()
         else:
             append_log("error", "tray",
                        "原生托盘也失败：%s（错误码 %r）。"
                        "托盘图标将不可用，但热键与主功能不受影响。"
                        % (explain_error(err), err))
+            # ⚠ 两种托盘都失败时，必须开一个隐藏窗口让事件循环活下去。
+            #   否则 Qt 会认为"没有窗口也没有托盘"，立刻退出——
+            #   用户看到的就是"双击闪一下就没"。
+            self._keep_alive_without_tray()
 
     def _schedule_startup_hooks(self):
         """投递「欢迎更新」弹窗与插件 startup 事件（顺序敏感）。

@@ -53,39 +53,30 @@ if BASE_DIR not in sys.path:
 _IS_MIGRATOR_RUN = len(sys.argv) > 1 and sys.argv[1] == "--run-migrator"
 
 
-def _acquire_single_instance():
-    """抢单实例锁。返回 (ok, why, error)。
-
-    ## 只拦"真正的重复启动"
-
-    本项目有三条"自己重启自己"的路径，它们的共同点是**新进程起来时
-    旧进程还没退出**：
-
-        1. UIA 提权    spawn_with_guard
-        2. 模拟升级    restart_with_update_popup
-        3. 应用更新    updater_install
-
-    这三处都在启动新进程前调用 `single_instance.handoff()` 打标记，
-    新进程看到宽限期内的标记就放行。**如果哪天新增了重启路径却忘了
-    打标记，UIA 提权和更新都会失效**——tests/test_single_instance.py
-    里有守卫测试盯着这一点。
-
-    源码态（非打包）不拦截：并发运行是开发常态。
-    """
-    try:
-        from core import single_instance
-
-        ok, why = single_instance.acquire()
-        return ok, why, None
-    except Exception as e:
-        return True, "error", e
-
-
-if _IS_MIGRATOR_RUN:
-    # 迁移器是主程序的子进程, 绝不能参与单实例竞争
-    _SINGLE_OK, _SINGLE_WHY, _SINGLE_ERR = True, "migrator", None
-else:
-    _SINGLE_OK, _SINGLE_WHY, _SINGLE_ERR = _acquire_single_instance()
+# ---------------------------------------------------------------------------
+# 单实例锁：**Python 层不做任何处理**
+# ---------------------------------------------------------------------------
+#
+# 互斥完全由注入 DLL（`launcher/inject_module.c` 的 `DllMain`）在
+# **进程初始化阶段**完成，早于 PyInstaller bootloader。它的行为是：
+#
+#     拿到锁                       → 继续启动，本进程就是唯一实例
+#     已有实例 + 持有效交接令牌     → 放行（这是程序自己在重启）
+#     已有实例 + 无令牌             → 唤醒已有实例 + 弹窗 + ExitProcess
+#
+# 所以：**能执行到本文件的进程，必然已经是唯一实例。**
+# 这里再做任何互斥判断都是多余且有害的——
+#
+# 曾经在 Python 层也抢了一次同名互斥体，结果：
+#
+#     DLL 已经在本进程内持有互斥体
+#     → Python 创建同名互斥体必然拿到 ERROR_ALREADY_EXISTS
+#     → 分辨不出"是本进程自己占的"还是"别的进程占的"
+#     → 把程序判定成重复启动 → 弹窗 → 自杀
+#
+# 就是"程序自己和自己互斥"。删掉整段即可，没有任何补偿逻辑需要保留。
+#
+# 源码态（`python main.py`）没有 DLL，也就不需要锁——并发运行是开发常态。
 
 
 from PySide6.QtWidgets import QApplication
@@ -101,26 +92,6 @@ def main():
 
     install_qt_log_filter()
     install_excepthook()
-
-    ok, why = _SINGLE_OK, _SINGLE_WHY
-    if _SINGLE_ERR is not None:
-        append_log("warn", "app", "单实例检查失败（按放行处理）：%r" % (_SINGLE_ERR,))
-
-    if not ok:
-        # 已经有实例在跑：弹一个提示，问要不要让那个实例显示主面板
-        append_log("info", "app", "检测到已有实例在运行，本进程即将退出。")
-        try:
-            from ui.already_running_dialog import (
-                show_already_running, wake_existing_instance,
-            )
-
-            if show_already_running():
-                wake_existing_instance()
-        except Exception:
-            pass
-        return
-    if why == "handoff":
-        append_log("info", "app", "检测到这是程序自身的重启，接管实例锁。")
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -180,6 +151,7 @@ def main():
     # 运行期组件通过 app 反向持有，避免被垃圾回收提前收走
     app.runtime = AppRuntime(app, load_config())
     sys.exit(app.exec())
+
 
 
 def _selftest_update(app):

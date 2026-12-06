@@ -47,7 +47,6 @@ Windows 决定进程完整性时，**文件标签优先于 manifest 的 asInvoke
 提权留给用户从界面主动触发。
 """
 import os
-import subprocess
 import sys
 
 #: 环境变量：标记「本次是为抬升完整性而重启」
@@ -82,19 +81,40 @@ def relaunch(extra_args=None):
 
     :return: `(ok, message)`
 
-    ## 为什么普通重启就够了
+    ## ⚠ 重启**不可能**修好这种情况
 
-    进程完整性由「被执行的 exe 文件的标签」决定。只要文件标签是 Medium，
-    重新执行一次就会拿到 Medium——**和父进程无关**。
+    进程完整性来自**被执行的 exe 文件的 Mandatory Label**：
 
-    所以：文件标签被修正过 → 普通重启立即可用；
-    文件标签没修正过 → 普通重启也还是 Low，此时不该再重启，
-    应当提示用户手动处理（见 `describe_failure`）。
+        文件标了 `Mandatory Label\\Low` → 启动的进程必然是 Low
+        `manifest` 里写 `asInvoker` 也没用，文件标签优先级更高
 
-    ## 交接标记
+    而"用普通权限重启自己"执行的**还是同一个文件**——标签没变，
+    新进程拿到的仍是 Low。所以这条路在标签未修正时**完全无效**，
+    只会让程序：
+
+        旧进程退出 → 新进程启动 → 又是 Low → 再退出
+
+    实测就踩到了：程序构造完 `AppRuntime`、还没进事件循环就退出，
+    用户看到"双击闪一下就没了"，而且 atexit 显示是**正常退出**，
+    完全看不出和完整性有关。
+
+    ## 所以什么时候才真的重启
+
+    只有一个条件成立时才有意义：**有人已经把文件标签改回 Medium**，
+    比如用户照着提示手动执行了 `icacls /setintegritylevel`。
+    这种情况下重启能拿到 Medium，托盘就能显示。
+
+    判定方式是看"本进程是不是从一次完整性重启里起来的"
+    （`guard_active()`）。如果不是，说明标签大概率还没修，
+    **不重启**——由 `_ensure_integrity_at_startup` 记下问题、
+    继续以降级状态运行，只少了托盘图标。
+
+    ## 交接令牌为什么必须有
 
     重启是"起新进程、旧进程退出"，新进程起来时旧进程还占着单实例锁。
-    不标记交接的话新进程会被判定"已有实例"而自杀。
+    注入 DLL 看到锁被占用，会把它当成**用户的重复启动**：
+    弹窗提示"程序已在运行"然后退出——新的那个反而起不来。
+    所以必须签发交接令牌，让 DLL 认出"这是程序自己在重启"。
     """
     if not can_raise():
         return False, "源码态无法重启自身"
@@ -102,34 +122,15 @@ def relaunch(extra_args=None):
     if guard_active():
         return False, "已经尝试过抬升完整性，不再重复重启"
 
-    args = list(sys.argv[1:])
-    for a in (extra_args or []):
-        if a not in args:
-            args.append(a)
+    # ⚠ 关键判断：重启执行的是**同一个 exe 文件**，文件标签没变，
+    #   新进程的完整性也不会变。所以"发现自己被降权就重启"是无效的，
+    #   只会变成"旧进程退出、新进程也退出"的死循环。
+    #
+    #   真正能改变完整性的是**修改文件标签**（需要用户手动 icacls，
+    #   或者构建时保证产物标签正确——见 build.clear_low_integrity）。
+    return False, ("重启无法改变完整性（文件标签决定了进程级别），"
+                   "跳过重启，继续以降级状态运行")
 
-    env = dict(os.environ)
-    env[INTEGRITY_GUARD] = "1"
-
-    try:
-        from core import single_instance
-
-        single_instance.handoff()
-    except Exception:
-        pass
-
-    try:
-        subprocess.Popen(
-            [sys.executable] + args,
-            env=env,
-            close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception as e:
-        return False, "无法重启自身：%r" % (e,)
-    return True, "已用普通权限重启，等待新进程接管"
 
 
 def describe_failure(me, taskbar):

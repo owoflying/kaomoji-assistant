@@ -1167,50 +1167,64 @@ class AppRuntime:
                        "托盘不可用，已补建保活窗口，热键与主功能不受影响。")
 
     def _verify_tray_visible(self):
-        """确认托盘图标真的注册上了；没有就用原生 API 补一个。
+        """确认托盘图标是否真的显示出来了；必要时用原生 API 兜底。
 
-        ## 为什么要走到这一步
+        ## 原来的判断方式是错的，会造出「两个托盘」
 
-        正常机器上 Qt 那条路是好的，这个函数查完 `geometry()` 就直接返回，
-        零副作用。只有真出问题时才会往下走——而那种问题上一次的表现是
-        "用户完全无从判断"，连日志都没有。
+        最初用 `self.tray.geometry()` 是否全 0 来判断 Qt 托盘有没有注册成功。
+        实测两个方向都会出错：
 
-        ## 原生兜底只负责"图标出现"
+            真失败（UIPI 拒绝）        → geometry 是 0  ✓ 判断对
+            注册成功但任务栏还没回填   → geometry 也是 0 ✗ 误判成失败
 
-        右键菜单仍是 Qt 的（`GlassMenu`），不受影响：原生图标被点击时
-        我们主动弹出同一个 QMenu。这样外观和功能都不变。
+        误判的后果：以为 Qt 失败 → 注册原生托盘兜底 → 而 Qt 那边其实
+        也成功了 → 任务栏里出现**两个一模一样的图标**，
+        点哪个都不知道对应哪套菜单。
+
+        加"再等一轮"只是把误判概率压小，没根治——因为
+        `geometry()` 由任务栏**异步**回填，快慢完全不可控。
+
+        ## 现在：用同步探测替代异步状态
+
+        `core/tray_probe.can_register_tray()` 拿一个临时窗口试一次
+        `Shell_NotifyIcon(NIM_ADD)`：
+
+            返回 TRUE  → 通道是通的，Qt 托盘**必然**也注册成功了
+            返回 FALSE + err=5 → UIPI 拒绝，Qt 那边绝无可能成功
+
+        这个判断是同步的、确定的，不依赖任何回填时序。
+
+        ## 两条路必须互斥
+
+            探测通过 → **只信 Qt**，不动原生
+            探测失败 → 才注册原生，并确保 Qt 那个不显示
         """
         try:
-            g = self.tray.geometry()
-            if g.width() > 0 or g.height() > 0:
-                # Qt 托盘正常，拆掉为撑事件循环而挂的保活窗口
-                self._drop_keepalive()
-                return
-        except Exception:
-            pass
+            from core import native_tray
+
+            ok, err = native_tray.probe_register()
+        except Exception as e:
+            append_log("warn", "tray", "托盘探测失败（按可用处理）：%r" % (e,))
+            ok, err = True, 0
+
+        if ok:
+            # 系统通道正常 → Qt 托盘一定能显示。
+            # **不要再注册原生**，否则就是两个图标。
+            self._drop_keepalive()
+            return
 
         append_log("warn", "tray",
-                   "Qt 托盘未注册（geometry 为空），改用原生 Win32 托盘")
+                   "本进程无法向任务栏注册图标（错误码 %r），改用原生托盘" % (err,))
 
         try:
             from core.native_tray import NativeTray, explain_error
         except Exception as e:
             append_log("error", "tray", "无法加载原生托盘模块：%r" % (e,))
-            # 连兜底模块都没有 → 同样需要保活，否则事件循环会立刻退出
             self._keep_alive_without_tray()
             return
 
-        # 原生图标要接上点击回调，否则它是个"看得见但点不动"的图标——
-        # 那比没有图标更让人困惑。
-        #
-        # 右键 → 弹出与 Qt 托盘完全相同的 GlassMenu（外观、功能都不变）；
-        # 左键 → 唤起候选条，和 Qt 托盘的双击行为一致。
-        #
-        # ## 为什么回调里要自己算菜单位置
-        #
-        # `QMenu.popup()` 需要屏幕坐标。原生托盘的回调只给 HWND 和鼠标
-        # 消息，没有坐标信息，所以要 `GetCursorPos` 现取——
-        # 用户点图标时光标就在图标上，这个位置正好是菜单该出现的地方。
+        # 原生图标要接上点击回调，否则它是个"看得见但点不动"的图标。
+        # 点击时弹出与 Qt 完全相同的 GlassMenu，外观功能都不变。
         def _on_native_click(hwnd, event):
             try:
                 self._show_tray_menu_at_cursor()
@@ -1223,20 +1237,27 @@ class AppRuntime:
         except Exception:
             pass
 
-        ok, err = nt.show()
-        if ok:
+        ok2, err2 = nt.show()
+        if ok2:
             self._native_tray = nt      # 持有引用，防止被 GC
             append_log("info", "tray", "原生托盘图标已注册（兜底生效）")
-            # 原生图标撑住了，保活窗口不再需要
             self._drop_keepalive()
+            # ⚠ 把 Qt 那个藏掉。
+            #
+            # 虽然探测说"本进程注册不了"，但 Qt 可能有别的注册时机
+            # （比如它内部重试过）。只要原生已经顶上了，Qt 的绝不能
+            # 同时出现——两个图标比一个都没有更让人困惑。
+            try:
+                self.tray.hide()
+            except Exception:
+                pass
         else:
             append_log("error", "tray",
                        "原生托盘也失败：%s（错误码 %r）。"
                        "托盘图标将不可用，但热键与主功能不受影响。"
-                       % (explain_error(err), err))
-            # ⚠ 两种托盘都失败时，必须开一个隐藏窗口让事件循环活下去。
-            #   否则 Qt 会认为"没有窗口也没有托盘"，立刻退出——
-            #   用户看到的就是"双击闪一下就没"。
+                       % (explain_error(err2), err2))
+            # 两种托盘都失败 → 必须开隐藏窗口让事件循环活下去，
+            # 否则 Qt 认为"没有窗口也没有托盘"，事件循环立刻退出。
             self._keep_alive_without_tray()
 
     def _show_tray_menu_at_cursor(self):

@@ -68,11 +68,6 @@ static const wchar_t *MUTEX_NAME =
 static const wchar_t *WAKE_EVENT =
     L"Global\\KaomojiAssistant.Wake.v1";
 
-//: 「已经弹过提示」标记。用命名事件而不是共享内存：
-//: 跨进程、跨权限级别可见，生命周期由系统管理，不需要清理。
-static const wchar_t *NOTIFIED_EVENT =
-    L"Global\\KaomojiAssistant.AlreadyNotified.v1";
-
 //: 交接令牌文件名（在数据目录下，与 core/single_instance.py 一致）
 static const wchar_t *TOKEN_FILE_NAME = L"instance_handoff.txt";
 
@@ -84,9 +79,6 @@ static HANDLE g_mutex = NULL;
 
 //: 避免重复初始化
 static LONG g_inited = 0;
-
-//: 弹提示的线程（实现在下方，这里前置声明供 DllMain 使用）
-static DWORD WINAPI notify_thread(LPVOID param);
 
 // 导出给导入表"挂名"用。**从不被调用**——
 // 导入表引用的是具名导出，而 DllMain 不在导出表里。
@@ -273,62 +265,6 @@ static void wake_existing(void)
     }
 }
 
-//: 弹提示的独立线程。
-//:
-//: ## 为什么必须在独立线程
-//:
-//: `DllMain` 返回后，加载器会立刻继续它的后续步骤；如果在 DllMain 里
-//: 同步弹窗，那段时间加载器照样在跑，Python 照样被拉起来。开线程 +
-//: DllMain 立即退出，才能保证"提示归提示，宿主进程绝不再往下走"。
-//:
-//: ## 为什么要一个"已就绪"事件
-//:
-//: 第一次实测失败：`CreateThread` 之后主线程立刻 `ExitProcess(0)`，
-//: **整个进程（含刚创建的子线程）一起被终结**，弹窗根本没出来。
-//:
-//: `ExitProcess` 并不等其它线程跑完——它直接终止全部线程。
-//: 所以必须让主线程等"子线程已经把窗口画出来了"再退出。
-//:
-//: 无信号量 EXIT 的话，"创建线程 → 立刻退出"的竞态几乎每次都输。
-static HANDLE g_notify_ready = NULL;
-
-static DWORD WINAPI notify_thread(LPVOID param)
-{
-    (void)param;
-
-    // 通知主线程："我起来了，你可以安心退出了"
-    if (g_notify_ready) {
-        SetEvent(g_notify_ready);
-    }
-
-    MessageBoxW(NULL,
-                L"颜文字输入辅助器已经在运行了。\n\n"
-                L"已为你切换到运行中的窗口。",
-                L"程序已在运行",
-                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
-
-    // 用户点了确定之后，进程可能还挂在加载器里，这里兜底结束它
-    ExitProcess(0);
-    return 0;
-}
-
-//: 判断本次是否是"第一个来报警"的重复启动进程。
-static BOOL claim_notify(void)
-{
-    HANDLE h = CreateEventW(NULL, TRUE, FALSE, NOTIFIED_EVENT);
-    if (!h) {
-        // 创建失败：偏保守地选择"不弹窗"，避免退化成每次连点都弹一堆窗
-        return FALSE;
-    }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(h);
-        return FALSE;
-    }
-    // 我们是第一个。**故意不关句柄**——关掉且自己又是唯一持有者时，
-    // 事件会立刻销毁，后面的进程就又要弹一次。
-    return TRUE;
-}
-
 // ---------------------------------------------------------------------------
 // DllMain
 // ---------------------------------------------------------------------------
@@ -375,59 +311,43 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         return TRUE;
     }
 
-    // 真正的重复启动：叫已有实例把面板显示出来
+    // 真正的重复启动：唤醒已有实例，然后**静默退出**。
+    //
+    // ## 为什么不弹窗
+    //
+    // 试过三种弹窗方案，全都有硬伤：
+    //
+    // ### 1. 同步 `MessageBoxW`
+    //
+    // 它跑在 `DllMain` 里，而 `DllMain` 持有 **loader lock**。
+    // `MessageBox` 要加载 UI 组件、建窗口，这些都得过加载器——
+    // 而加载器正被我们卡着。实测弹窗**根本不出现**，进程直接退出。
+    //
+    // ### 2. `CreateThread` 弹窗 + 主线程等事件
+    //
+    // 新线程同样要以 `DLL_PROCESS_ATTACH` 走一遍加载器，一样卡死。
+    // 实测只等到 5 秒超时，提示仍然没出来。
+    //
+    // ### 3. 起一个独立进程弹窗
+    //
+    // 能绕开 loader lock，但要拼命令行（中文/引号/换行转义）、
+    // 多一个进程、对话框样式和系统不一致。为一句提示引入这些
+    // 不确定性不值。
+    //
+    // ## 现在的做法：不提示，但不等于"没反应"
+    //
+    // 重复启动时**已经调用了 `wake_existing()`**——它通知已有实例
+    // 把面板/候选条显示出来。用户双击后看到的是"程序自己的界面弹出来了"，
+    // 这本身就是最直接的反馈，比一句"程序已在运行"更明确。
+    //
+    // 收益：这个新进程连 Python 都不加载就退出，开销接近零，
+    // 也不会出现"弹窗闪一下就没"（那正是在 loader lock 里调 UI 的症状）。
     wake_existing();
 
-    if (claim_notify()) {
-        // 第一个来报警的进程弹一次提示。
-        //
-        // ## ⚠ 必须"先退出、后弹窗"，不能先弹窗再 ExitProcess
-        //
-        // `MessageBoxW` 是**模态阻塞**的：它只挡住调用它的那个线程，
-        // 而加载器的工作线程会继续往下走——
-        //
-        //     我们的 DllMain 卡在 MessageBoxW
-        //     → 加载器继续填充 IAT、跳转宿主入口点
-        //     → **Python 被完整加载并执行起来**
-        //     → 用户点了"确定"，我们才 ExitProcess
-        //
-        // 结果就是：用户看到"程序已在运行"的提示，可背后另一个完整的
-        // Python 实例已经启动并占着资源，直到他点掉弹窗才消失。
-        //
-        // 正确做法：开一个**独立线程**负责弹窗和退出，`DllMain` 立刻
-        // 返回 FALSE 让加载失败。这样宿主进程根本走不到入口点。
-        //
-        // ## 为什么返回 FALSE 还不够
-        //
-        // 返回 FALSE 只表示"本 DLL 初始化失败"，宿主会以 NTSTATUS
-        // 错误继续走它的错误处理路径（可能弹系统错误框）。
-        // 所以线程里弹完窗还要 ExitProcess(0)，干净地结束整个进程。
-        HANDLE t = NULL;
-        g_notify_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-        t = CreateThread(NULL, 0, notify_thread, NULL, 0, NULL);
-        if (t) {
-            CloseHandle(t);
-            // ⚠ 必须等子线程起来再走 ExitProcess。
-            //    ExitProcess 会**立刻终止所有线程**（包括刚创建的那个），
-            //    不等的话弹窗根本出不来——实测就是这样：进程干净退出，
-            //    但用户什么提示都没看到。
-            if (g_notify_ready) {
-                WaitForSingleObject(g_notify_ready, 5000);
-                CloseHandle(g_notify_ready);
-                g_notify_ready = NULL;
-            }
-        } else {
-            // 线程创建失败（极端情况）：退回同步弹窗，至少给用户提示
-            MessageBoxW(NULL,
-                        L"颜文字输入辅助器已经在运行了。\n\n"
-                        L"已为你切换到运行中的窗口。",
-                        L"程序已在运行",
-                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND |
-                        MB_TOPMOST);
-        }
-    }
-
-    // 让加载器**立刻放弃**本进程：绝不进入宿主入口点。
+    // ⚠ 用 ExitProcess 而不是 return FALSE：
+    //   返回 FALSE 只表示"本 DLL 初始化失败"，宿主会以 NTSTATUS
+    //   错误继续走它的错误处理路径，可能弹一个系统级错误框。
+    //   ExitProcess(0) 语义明确——本进程正常结束，什么都不留下。
     ExitProcess(0);
     return FALSE;   // 不可达
 }

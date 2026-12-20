@@ -1225,11 +1225,37 @@ class AppRuntime:
 
         # 原生图标要接上点击回调，否则它是个"看得见但点不动"的图标。
         # 点击时弹出与 Qt 完全相同的 GlassMenu，外观功能都不变。
+        #
+        # ## ⚠ 不能在回调里**直接**调用 Qt
+        #
+        # 这个回调是从 **Win32 窗口过程**（`_proc`）里同步调用的——那是
+        # 我们自己的 `DefWindowProc` 链条，**不在 Qt 的事件循环之内**。
+        #
+        # 而 `menu.popup()` 内部会开一个**嵌套事件循环**（菜单就是模态的）。
+        # 在非 Qt 的窗口过程里开嵌套事件循环，等于让 Qt 的栈被递归压进去：
+        # 主题广播、样式重贴、玻璃自绘都会在这期间反复触发，
+        # 实测表现就是**右键一瞬间剧烈卡顿，随后崩溃**。
+        #
+        # 所以这里**只做一件事**：把真正的弹菜单动作投递给 Qt 事件循环，
+        # 由 `QTimer.singleShot(0, ...)` 在下一轮消息循环里执行。
+        # 这样它就回到了 Qt 的正常上下文，和 `aboutToShow` 里的
+        # 刷新逻辑走的是同一条路径。
         def _on_native_click(hwnd, event):
             try:
-                self._show_tray_menu_at_cursor()
+                from PySide6.QtCore import QTimer
+
+                QTimer.singleShot(0, self._show_tray_menu_at_cursor)
             except Exception as e:
-                append_log("warn", "tray", "原生托盘菜单弹出失败：%r" % (e,))
+                append_log("warn", "tray", "原生托盘菜单投递失败：%r" % (e,))
+
+        # ⚠ 这个回调由 Win32 的 `DefWindowProc` 链条同步触发，
+        #   不在 Qt 的事件循环里。**绝不能在回调里直接调 Qt 的阻塞 API**
+        #   （`menu.popup()` 会开嵌套事件循环，在非 Qt 上下文里会重入崩溃）。
+        #   所以上面只做 `QTimer.singleShot`，把真正的动作排到下一轮。
+        #
+        #   实测：右键 → 剧烈卡顿 → 崩溃。改动前是直接同步调
+        #   `_show_tray_menu_at_cursor()`，那里面又有一次
+        #   `_refresh_tray_menu()`（与 aboutToShow 重复，每次刷新两遍）。
 
         nt = NativeTray(tip="颜文字输入辅助器", on_click=_on_native_click)
         try:
@@ -1288,12 +1314,23 @@ class AppRuntime:
             pt = wintypes.POINT()
             ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
 
-            # 菜单弹出前先刷一次外观（右键场景本来由 aboutToShow 负责，
-            # 但 popup() 不一定会触发它，这里显式调一次保证观感一致）
-            try:
-                self._refresh_tray_menu()
-            except Exception:
-                pass
+            # ⚠ **不要在这里再调 `_refresh_tray_menu()`。**
+            #
+            # `menu.aboutToShow` 已经连着它（见 `_build_tray` 里的
+            # `self.menu.aboutToShow.connect(self._refresh_tray_menu)`）。
+            # `popup()` 会触发 `aboutToShow`，所以刷新本来就会发生一次。
+            #
+            # 这里再显式调一次 = **每次右键刷新两遍**。而一次刷新包括：
+            #
+            #     解析主题 → 清玻璃 composer 缓存 → 清 QSS 再重贴（强制
+            #     repolish）→ menu.update()
+            #
+            # 其中 GlassMenu 的自绘玻璃要在 `paintEvent` 里做图像合成。
+            # 在 `popup()` 即将显示菜单的当口同步做两遍，实测表现就是
+            # **右键瞬间剧烈卡顿，随后崩溃**。
+            #
+            # 交给 `aboutToShow` 就够了——它本来就是为"每次弹出前刷新"
+            # 设计的，且时机在菜单真正绘制之前，不会和绘制抢资源。
 
             self.menu.popup(QPoint(pt.x, pt.y))
         except Exception as e:

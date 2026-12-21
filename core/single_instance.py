@@ -2,11 +2,11 @@
 
 ## 职责边界（这一版重新划过）
 
-    注入 DLL（launcher/inject_module.c）   **唯一**负责互斥
+    注入的入口点前置代码（launcher/inject_entry.c）  **唯一**负责互斥
     本模块（Python）                        **只**负责签发/校验交接令牌
 
 本模块**不做任何互斥动作**——不创建互斥体、不判断"是否已有实例"。
-那些全部由 DLL 在进程初始化阶段完成（早于 PyInstaller bootloader）。
+那些全部由入口点前置代码在进程初始化阶段完成（早于 PyInstaller bootloader）。
 
 ## 为什么原来那套不行
 
@@ -18,9 +18,9 @@
 漏洞很明显：**30 秒内任何人启动都会被放行**。用户连点、别人双击，
 全被当成"自己重启"，单实例保护在这 30 秒里等于不存在。
 
-而且旧实现里 Python 层**也**自己抢一次互斥体，与 DLL 的那把冲突：
+而且旧实现里 Python 层**也**自己抢一次互斥体，与前置代码的那把冲突：
 
-    DLL 用 CreateMutexW(..., TRUE) 拿到锁并持有
+    前置代码用 CreateMutexW(..., TRUE) 拿到锁并持有
     Python 再创建同名互斥体 → 必然 ERROR_ALREADY_EXISTS
     → 分不清是"别的进程占着"还是"本进程自己占着"
     → 把程序判定成重复启动 → 弹窗 → 自杀
@@ -63,7 +63,7 @@ TOKEN_ARG = "--instance-token="
 
 #: 互斥体名字（DLL 用同一把）。
 #:
-#: ⚠ 这里的值与 launcher/inject_module.c 的 MUTEX_NAME **必须完全一致**。
+#: ⚠ 这里的值与 launcher/inject_entry.c 的 MUTEX_NAME **必须完全一致**。
 #:   不一致 = 两把不同的锁 = 单实例保护完全失效，而且没有任何报错。
 #:   tests/test_single_instance.py 里有一条测试盯着两边的一致性。
 MUTEX_NAME = "Global\\KaomojiAssistant.SingleInstance.v1"

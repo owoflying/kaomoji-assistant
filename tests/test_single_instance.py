@@ -3,7 +3,7 @@
 ## 这个文件的职责变了
 
 旧版测的是"Python 层怎么抢互斥体"。现在**互斥完全由注入 DLL 负责**
-（`launcher/inject_module.c` 的 `DllMain`，在 PyInstaller bootloader 之前执行），
+（`launcher/inject_entry.c` 的 `DllMain`，在 PyInstaller bootloader 之前执行），
 Python 侧只做一件它该做的事：**为"程序自己重启自己"签发一次性交接令牌**。
 
 所以要守的不变量也跟着变了：
@@ -205,7 +205,7 @@ def test_mutex_name_matches_dll_source():
     完全看不出是命名不一致。
     """
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    src = os.path.join(root, "launcher", "inject_module.c")
+    src = os.path.join(root, "launcher", "inject_entry.c")
     assert os.path.isfile(src), "注入模块源码不存在"
 
     with open(src, "r", encoding="utf-8") as f:
@@ -224,7 +224,7 @@ def test_mutex_name_matches_dll_source():
 def test_token_arg_matches_dll_source():
     """令牌参数前缀也必须与 DLL 一致。"""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    src = os.path.join(root, "launcher", "inject_module.c")
+    src = os.path.join(root, "launcher", "inject_entry.c")
     with open(src, "r", encoding="utf-8") as f:
         text = f.read()
     assert "TOKEN_ARG" in text

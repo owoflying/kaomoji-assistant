@@ -94,3 +94,4 @@ launcher/*.obj
 launcher/*.lib
 launcher/*.exp
 launcher/*.dll
+launcher/kaoji_stub.exe

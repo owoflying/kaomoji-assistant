@@ -505,71 +505,43 @@ def _find_msvc():
     return None, None
 
 
-def build_inject_dll(log=None):
-    """编译单实例注入 DLL（C 版，用 MSVC）。
+#: 单实例守护代码（C 源）。编译成位置无关的 stub，再由入口点补丁打进 exe。
+INJECT_SRC = "launcher/inject_entry.c"
 
-    ## 为什么需要这个 DLL
 
-    主程序是 PyInstaller 打包的。从"进程被创建"到"执行第一行 Python"
-    约 **1.3 秒**（实测 bootloader 1.29s + Python 导入 0.17s）。
-    这段时间进程已经存在，却没有任何我们的代码在跑——写在 Python 里的
-    单实例锁来不及生效，连点就会开出多个实例。
+def build_inject_stub(log=None):
+    """把单实例守护代码编译成**位置无关、无 CRT/无导入表**的 stub exe。
 
-    DLL 被注入到 exe 的**导入表**里，Windows 加载器会在
-    **入口点之前**加载它并调用 `DllMain`。这是最早能执行我们自己代码的时刻，
-    比 bootloader 还早。
+    ## 为什么要这个 stub
 
-    ## 为什么不用改入口点 + shellcode
+    入口点前置代码（`KaojiDecide`）必须满足：
 
-    实测失败：PyInstaller 的 exe 开了 Control Flow Guard，
-    `jmp rax` 这类间接跳转会被拦截，进程以 `0xC0000409` 崩溃。
+        * 不依赖 CRT / 导入表（否则加载器在跑它之前要先解析这些）
+        * 全部 RIP 相对寻址（搬进目标 exe 的新段后仍正确）
 
-    ## 编译失败怎么办
+    所以单独编成 `/NODEFAULTLIB` 的 stub，由 `tools/pe_entry_patch` 把
+    它的 `.text`/`.rdata` 搬进目标 exe 的新段。
 
-    **不算致命**：退回"只有 Python 层锁"的状态（锁仍在 main.py 顶层，
-    能挡住绝大多数重复启动，只是在 bootloader 那 1.3 秒的窗口内
-    极快速连点仍可能多开）。所以这里只警告、不中止构建。
+    :return: stub 路径（成功）/ None
     """
-    src_c = os.path.join(HERE, "launcher", "inject_module.c")
-    src_def = os.path.join(HERE, "launcher", "kaoji_inject.def")
-    out_dll = os.path.join(HERE, "launcher", "kaoji_inject.dll")
-
-    if not os.path.isfile(src_c):
-        _log(log, "警告：缺少 launcher/inject_module.c，跳过注入模块")
-        return None
-
-    cl, vcvars = _find_msvc()
-    if not cl:
-        _log(log, "警告：找不到 MSVC（cl.exe），跳过注入模块。"
-                  "连点仍可能多开（Python 层锁只能缩小窗口）")
+    src = os.path.join(HERE, INJECT_SRC)
+    if not os.path.isfile(src):
+        _log(log, "警告：缺少 %s，跳过单实例守护" % INJECT_SRC)
         return None
 
     import subprocess
+    import tempfile
 
-    # 用 vcvars64 初始化环境后再编译。/utf-8 必须加：
-    # 源码里的中文注释是 UTF-8，而 MSVC 默认按 GBK 读，会直接语法错。
-    #
-    # ⚠ 这里**必须**用 shell=True + 传字符串，不能传列表：
-    #   `call "...vcvars64.bat" && cl ...` 里的 `&&` 是 cmd 语法，
-    #   传列表时 Python 会把整个字符串当成一个可执行文件名。
-    #
-    # ⚠ capture_output 必须显式指定 encoding="utf-8"。
-    #   cl.exe 的输出含中文（我们源码里的注释在错误信息里会被回显），
-    #   默认按 GBK 解码会抛 UnicodeDecodeError——而且它发生在读线程里，
-    #   异常被吞掉，外层只能看到"返回码 2、无输出"，完全查不到原因。
-    #   （core/migration.py 里也踩过同一个坑。）
-    # ⚠ 编译分两步：先用 vcvars64 导出环境，再用那个环境跑 cl。
-    #
-    # 为什么不写成 `call vcvars && cl ...` 一行：
-    #   实测在 Python 的 subprocess 里这样跑，cl 会报
-    #   `error D8018: 无法打开输出文件`——但**同样的命令在 PowerShell
-    #   里手动跑是成功的**。差别在于 subprocess 继承的环境变量不完整，
-    #   vcvars 设置 INCLUDE/LIB/PATH 的动作没能传达到 cl。
-    #   拆成"先导出、再套用"最稳，而且出错时能看到具体是哪一步。
-    workdir = os.path.dirname(out_dll)
+    cl, vcvars = _find_msvc()
+    if not cl:
+        _log(log, "警告：找不到 MSVC（cl.exe），跳过单实例守护。"
+                  "连点可能多开")
+        return None
+
+    out_dir = os.path.join(HERE, "launcher")
+    out_stub = os.path.join(out_dir, "kaoji_stub.exe")
+
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-    # 第一步：让 vcvars64 把环境打印出来
     try:
         r = subprocess.run(
             'call "%s" >nul 2>&1 && set' % vcvars,
@@ -587,50 +559,38 @@ def build_inject_dll(log=None):
         if "=" in line:
             k, _sep, v = line.partition("=")
             env[k.strip()] = v.strip()
-    env["PATH"] = env.get("PATH", "") + os.pathsep + os.path.dirname(cl)
-
-    # ⚠ 显式把临时目录指到一个**确定可写**的地方。
-    #
-    # cl 通过 TEMP/TMP 定位链接器响应文件。某些受限环境下
-    # `tempfile.gettempdir()` 会回退到工作区（甚至项目根），
-    # 而那个位置不一定对当前子进程可写 —— 于是：
-    #
-    #     error D8018: 无法创建链接器响应文件
-    #
-    # 这个错误既不提路径也不提权限，是本轮排查里最费时的一处。
-    # 直接新建一个目录并同时设给 TEMP/TMP，同时用作 cwd，万无一失。
-    import tempfile
+    bindir = os.path.dirname(cl)
+    env["PATH"] = env.get("PATH", "") + os.pathsep + bindir
 
     workdir = tempfile.mkdtemp(prefix="kaoji_cl_")
     env["TEMP"] = workdir
     env["TMP"] = workdir
-
-    # 第二步：用准备好的环境调 cl
-    #
-    # ⚠ `cwd` 必须是**临时目录**，不能是项目目录。
-    #
-    # cl 会在**当前工作目录**写链接器响应文件（临时文件）。项目目录在
-    # 某些受限环境下不可写，于是报：
-    #
-    #     error D8018: 无法创建链接器响应文件
-    #
-    # 这个错误信息完全不提"权限/位置"，第一眼看起来像输出路径写错，
-    # 极容易往错误方向排查（我在这上面绕了很久）。
-    #
-    # 所有输入输出都用**绝对路径**，所以工作目录换成临时目录不影响结果。
-    cl_cmd = [cl, "/nologo", "/utf-8", "/O2", "/LD", "/MT", "/GS-",
-              "/Fe:" + out_dll, src_c,
-              # user32.lib：MessageBoxW 在里。不加会报
-              #   LNK2019: 无法解析的外部符号 __imp_MessageBoxW
-              # 只有链接期才会发现，编译期看源码完全正常。
-              "/link", "/INCREMENTAL:NO", "/DEF:" + src_def, "user32.lib"]
     try:
-        r2 = subprocess.run(cl_cmd, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace",
-                            cwd=workdir, env=env, creationflags=flags)
-    except Exception as e:
-        _log(log, "警告：执行 cl.exe 失败：%r" % (e,))
-        return None
+        obj = os.path.join(workdir, "inject_entry.obj")
+        r2 = subprocess.run(
+            [cl, "/nologo", "/utf-8", "/O2", "/GS-", "/c", src,
+             "/Fo:" + obj],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", cwd=workdir, env=env, creationflags=flags)
+        if r2.returncode != 0:
+            detail = (r2.stdout or "") + (r2.stderr or "")
+            _log(log, "警告：单实例守护编译失败（连点可能多开）：%s"
+                 % detail.strip()[-400:])
+            return None
+
+        link = os.path.join(bindir, "link.exe")
+        r3 = subprocess.run(
+            [link, "/nologo", "/NODEFAULTLIB", "/ENTRY:KaojiDecide",
+             "/SUBSYSTEM:CONSOLE", "/OUT:" + out_stub, "/INCREMENTAL:NO",
+             "/FIXED", "/BASE:0x140000000", "/DYNAMICBASE:NO", "/NXCOMPAT",
+             "/EXPORT:KaojiDecide", obj],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", cwd=workdir, env=env, creationflags=flags)
+        if r3.returncode != 0 or not os.path.isfile(out_stub):
+            detail = (r3.stdout or "") + (r3.stderr or "")
+            _log(log, "警告：单实例守护链接失败（连点可能多开）：%s"
+                 % detail.strip()[-400:])
+            return None
     finally:
         try:
             import shutil as _sh
@@ -638,69 +598,58 @@ def build_inject_dll(log=None):
         except Exception:
             pass
 
-    if r2.returncode != 0 or not os.path.isfile(out_dll):
-        detail = (r2.stdout or "") + (r2.stderr or "")
-        _log(log, "警告：注入模块编译失败（连点仍可能多开）：%s"
-              % detail.strip()[-400:])
-        return None
-
-    _log(log, "已编译单实例注入模块：%s（%d 字节）"
-              % (os.path.basename(out_dll), os.path.getsize(out_dll)))
-    return out_dll
+    _log(log, "已编译单实例守护 stub：%s（%d 字节）"
+         % (os.path.basename(out_stub), os.path.getsize(out_stub)))
+    return out_stub
 
 
-def stage_inject_dll(dist_dir=None, log=None):
-    """在产物 exe 的导入表里挂上注入 DLL，并把 DLL 复制到 exe 同目录。
+def stage_inject_entry(dist_dir=None, log=None):
+    """把单实例守护**直接编进 exe 本体**（入口点前置代码）。
 
     ## 效果
 
-        用户双击         → 加载器先调 DLL 的 DllMain → 抢互斥体
-        抢到             → 正常启动主程序
-        已被占用         → 唤醒已有实例，本进程**在 bootloader 之前就退出**
+        用户双击         → 加载器进入我们的入口桩
+        抢到单实例锁      → 跳回 PyInstaller 原入口 → 正常启动
+        已被占用          → 唤醒已有实例 → 本进程在 bootloader 之前退出
 
-    第二个实例因此连 Python 都不加载，开销接近零。
+    ## 相比旧方案（外部 DLL + 导入表）
+
+    * **不需要额外 DLL 文件**（用户目录更干净，也不会被误删/替换）
+    * 没有「外置 DLL 按文件名加载」这个可被劫持的注入面
+    * 代码在 exe 自身段里，随 exe 签名/哈希一起走
 
     ## 幂等
 
-    `inject_import()` 会检查导入表里有没有这个 DLL，重复调用直接跳过。
+    已存在 `.kentry` 段则跳过。
 
     :return: 成功返回 True
     """
-    dll = build_inject_dll(log)
-    if not dll:
+    stub = build_inject_stub(log)
+    if not stub:
         return False
 
     dist_dir = dist_dir or os.path.join(HERE, "dist", _APP_NAME)
     exe = os.path.join(dist_dir, _APP_NAME + ".exe")
     if not os.path.isfile(exe):
-        _log(log, "警告：找不到 %s，跳过注入" % exe)
-        return False
-
-    # DLL 必须和 exe 同目录（导入表里只写了文件名，加载器按搜索路径找）
-    dst_dll = os.path.join(dist_dir, os.path.basename(dll))
-    try:
-        import shutil
-        shutil.copy2(dll, dst_dll)
-    except Exception as e:
-        _log(log, "警告：复制注入模块失败：%s" % e)
+        _log(log, "警告：找不到 %s，跳过入口点补丁" % exe)
         return False
 
     try:
         import sys as _sys
         if HERE not in _sys.path:
             _sys.path.insert(0, HERE)
-        from tools import pe_import_inject
+        from tools import pe_entry_patch
 
-        ok, msg = pe_import_inject.inject_import(exe)
+        ok, msg = pe_entry_patch.inject_entry(exe, stub)
     except Exception as e:
-        _log(log, "警告：导入表注入失败（连点可能多开）：%r" % (e,))
+        _log(log, "警告：入口点补丁失败（连点可能多开）：%r" % (e,))
         return False
 
     if not ok:
-        _log(log, "警告：导入表注入失败（连点可能多开）：%s" % msg)
+        _log(log, "跳过入口点补丁：%s" % msg)
         return False
 
-    _log(log, "已注入单实例守护：%s" % msg)
+    _log(log, "已注入单实例守护（入口点前置）：%s" % msg)
     return True
 
 
@@ -935,16 +884,16 @@ def _build_with(version, notes):
             clear_low_integrity()
         except Exception as e:
             print("[build] 清除完整性标签失败（可忽略，但托盘可能不显示）：%s" % e)
-        # 注入单实例守护 DLL（改导入表）。
+        # 把单实例守护**直接编进 exe 本体**（入口点前置代码）。
         #
-        # 这是唯一能在 bootloader 那 1.3 秒窗口内抢到锁的办法：
-        # Windows 加载器在**入口点之前**就会加载导入表里的 DLL 并调用
-        # 它的 DllMain。效果是第二个实例连 Python 都不加载就退出。
+        # 之前是「编译外部 DLL + 写导入表」（Windows 加载器在入口点之前
+        # 调 DLL 的 DllMain）。现在改成把同样逻辑编进 exe 自己的新段，
+        # 入口点指向它 —— 不再有外部 DLL、不释放任何文件。
         #
-        # ⚠ 必须在清除完整性标签**之后再做一次**：DLL 是刚编译出来的
-        # 新文件，同样可能带上 Low 标签。
+        # ⚠ 必须在清除完整性标签**之后再做一次**：新写入的内容不会带
+        #   标签，但 exe 被重写后要确保它仍是 Medium。
         try:
-            if stage_inject_dll():
+            if stage_inject_entry():
                 clear_low_integrity()
         except Exception as e:
             print("[build] 注入单实例守护失败（连点可能多开）：%s" % e)

@@ -57,26 +57,27 @@ _IS_MIGRATOR_RUN = len(sys.argv) > 1 and sys.argv[1] == "--run-migrator"
 # 单实例锁：**Python 层不做任何处理**
 # ---------------------------------------------------------------------------
 #
-# 互斥完全由注入 DLL（`launcher/inject_module.c` 的 `DllMain`）在
+# 互斥完全由**入口点前置代码**（`launcher/inject_entry.c`，构建时由
+# `tools/pe_entry_patch.py` 写入 exe 新段并把 PE 入口点指过去）在
 # **进程初始化阶段**完成，早于 PyInstaller bootloader。它的行为是：
 #
-#     拿到锁                       → 继续启动，本进程就是唯一实例
+#     拿到锁                       → 跳回原入口，继续启动（唯一实例）
 #     已有实例 + 持有效交接令牌     → 放行（这是程序自己在重启）
-#     已有实例 + 无令牌             → 唤醒已有实例 + 弹窗 + ExitProcess
+#     已有实例 + 无令牌             → 唤醒已有实例 + 静默 ExitProcess
 #
 # 所以：**能执行到本文件的进程，必然已经是唯一实例。**
 # 这里再做任何互斥判断都是多余且有害的——
 #
 # 曾经在 Python 层也抢了一次同名互斥体，结果：
 #
-#     DLL 已经在本进程内持有互斥体
+#     前置代码已经在本进程内持有互斥体
 #     → Python 创建同名互斥体必然拿到 ERROR_ALREADY_EXISTS
 #     → 分辨不出"是本进程自己占的"还是"别的进程占的"
 #     → 把程序判定成重复启动 → 弹窗 → 自杀
 #
 # 就是"程序自己和自己互斥"。删掉整段即可，没有任何补偿逻辑需要保留。
 #
-# 源码态（`python main.py`）没有 DLL，也就不需要锁——并发运行是开发常态。
+# 源码态（`python main.py`）没有这段前置代码，也就不需要锁——并发运行是开发常态。
 
 
 from PySide6.QtWidgets import QApplication

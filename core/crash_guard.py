@@ -524,6 +524,48 @@ def install():
         return
     _installed = True
 
+    # ---- 第一道：C 层崩溃 ----
+    #
+    # ⚠ `sys.excepthook` / `threading.excepthook` **只能抓到 Python 异常**。
+    #
+    # 程序还有一大类崩溃发生在 Python 之外：
+    #
+    #     0xC000041D  STATUS_FATAL_USER_CALLBACK_EXCEPTION  用户回调里抛异常
+    #     0xC0000005  ACCESS_VIOLATION                      访问违规
+    #     0xC0000409  STACK_BUFFER_OVERRUN
+    #
+    # 这些是 Qt/C 层的事（或 ctypes 回调、pynput 钩子），Python 的异常钩子
+    # **根本不会被调用**——所以它们一直没能被兜底抓到，日志里也一片空白。
+    # 用户看到的现象就是"闪退，什么提示都没有"。
+    #
+    # `faulthandler` 能接住这类：进程因信号/致命错误终止时，它把**当时的
+    # Python 调用栈**写进指定文件。虽然未必能定位到 C 层那行，但至少能知道
+    # 崩溃瞬间 Python 在做什么——比什么都没有强得多。
+    #
+    # 写进 `faulthandler_<pid>.txt`：多进程时不会互相覆盖。
+    try:
+        import faulthandler as _fh
+        import os as _os
+
+        try:
+            from core.runtime import app_data_dir
+
+            _dir = _os.path.join(app_data_dir(), "crashes")
+        except Exception:
+            _dir = None
+        if _dir:
+            try:
+                _os.makedirs(_dir, exist_ok=True)
+                _p = _os.path.join(_dir, "faulthandler_%d.txt" % _os.getpid())
+                _f = open(_p, "w", encoding="utf-8")
+                _fh.enable(file=_f, all_threads=True)
+                # 保持引用：文件对象被 GC 掉后 faulthandler 写的就没了
+                globals()["_FAULTHANDLER_FILE"] = _f
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     # 记住原始 hook，退化时还能用
     _orig_excepthook = sys.__excepthook__
 

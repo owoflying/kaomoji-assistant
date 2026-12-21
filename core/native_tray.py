@@ -166,12 +166,40 @@ class NativeTray:
             try:
                 if msg == WM_TRAY_CALLBACK:
                     # lparam 低字是鼠标消息
+                    #
+                    # ⚠ 只处理**抬起**事件，不处理按下。
+                    #
+                    # 原来写的是 `ev in (0x0205, 0x0204)`，注释还标成
+                    # "RCLICK/LCLICK" —— 但这两个其实是：
+                    #
+                    #     0x0204 = WM_RBUTTONDOWN  （右键按下）
+                    #     0x0205 = WM_RBUTTONUP    （右键抬起）
+                    #
+                    # 于是**一次右键会触发两次回调**：按下一次、抬起一次。
+                    # 每次都会排一个"弹菜单"，两个 QMenu.popup 前后脚叠在一起，
+                    # 加上自绘玻璃重绘，表现就是右键瞬间剧烈卡顿直到崩溃。
+                    #
+                    # 正确做法：和 Windows 的惯例一致，只在**抬起**时响应。
+                    # 右键用 WM_RBUTTONUP(0x0205)，左键用 WM_LBUTTONUP(0x0202)。
                     ev = lparam & 0xFFFF
-                    if ev in (0x0205, 0x0204) and self._on_click:   # RCLICK/LCLICK
+                    if ev in (0x0205, 0x0202) and self._on_click:
                         self._on_click(hwnd, ev)
                 return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
             except Exception:
-                return 0
+                # ⚠ 异常时**仍要**调用 DefWindowProcW，不能直接 return 0。
+                #
+                # 窗口过程必须为它不认识的每条消息把处理交回系统：
+                # `DefWindowProcW` 负责默认行为（移动/缩放/关闭/滚动…）。
+                # 直接 return 0 等于声称"我处理过了，而且结果是 FALSE"——
+                # 系统会认为这条消息处理失败，某些场景下会产生连锁问题
+                # （消息积压、窗口状态异常）。
+                #
+                # 在 `WM_TRAY_CALLBACK` 这种自定义消息上无所谓，
+                # 但这个窗口过程同时要处理系统消息。
+                try:
+                    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+                except Exception:
+                    return 0
 
         # 必须持有引用，否则回调被 GC 带走 → 收到消息时进程崩溃
         self._wndproc_ref = WNDPROC(_proc)

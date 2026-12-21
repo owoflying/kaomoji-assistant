@@ -392,7 +392,7 @@ class AppRuntime:
             # 日志窗口（可能开着）—— 传完整主题，才能带上配色预设
             self._theme_log_viewer(theme=theme)
 
-            # 托盘右键菜单：独立 QMenu 不继承全局 QSS，必须显式刷新
+            # 托盘右键菜单：独立的自绘弹窗，不继承全局 QSS，必须显式刷新
             self._theme_tray_menu(theme)
 
         finally:
@@ -757,8 +757,7 @@ class AppRuntime:
             self.app.setStyleSheet(ss)
             _apply_tooltip_palette(self.app, theme)
             if self.menu is not None:
-                self.menu.setStyleSheet(theme.menu_style(
-            glass=getattr(self.menu, "material_enabled", lambda: False)()))
+                self._theme_tray_menu(theme)
             self._applied_style = ss
             return None
 
@@ -768,8 +767,7 @@ class AppRuntime:
             self._applied_style = ss
             yield                      # 让事件循环跑一轮（遮罩/图标能刷一帧）
             if self.menu is not None:
-                self.menu.setStyleSheet(theme.menu_style(
-            glass=getattr(self.menu, "material_enabled", lambda: False)()))
+                self._theme_tray_menu(theme)
             yield
 
         return _steps()
@@ -1005,13 +1003,29 @@ class AppRuntime:
             self._learn_emotion_ignored()
 
     def _build_tray(self):
+        """建立托盘图标与右键菜单（**只走 Qt 一条路**）。
+
+        ## 为什么不再有"原生托盘兜底"
+
+        之前有两条路：Qt 的 `QSystemTrayIcon`，以及自己调 `Shell_NotifyIcon`
+        的原生兜底（`core/native_tray.py` 的 `NativeTray`）。两条路共用同一个
+        菜单对象，还要互相探测、互斥、隐藏对方——复杂度和崩溃面都高。
+
+        现在只走 Qt。**原生兜底整块删除**；`core/native_tray.py` 保留，
+        仅用于 `--diag` 的完整性/托盘诊断。
+
+        ## 为什么右键菜单不再 `setContextMenu`
+
+        `QSystemTrayIcon.setContextMenu()` 要求传一个 `QMenu`。
+        而新菜单 `GlassMenu` 是自绘的 `QWidget`——因为不能去改 `QMenu`
+        的窗口类型（见 `ui/glass_menu.py` 的说明；「关菜单必崩」就出在那）。
+        所以改为监听 `activated`，右键时自己在光标处 `popup()`。
+        """
         icon = make_icon()
         self.app.setWindowIcon(icon)
         self.tray = QSystemTrayIcon(icon, self.app)
         # 托盘菜单用 GlassMenu：**自绘**玻璃底（背景图裁剪 + 模糊 + 釉面高光）。
-        # 托盘菜单用**自绘玻璃材质**（背景图裁剪 + 模糊 + 釉面高光）。
         # 与统一主窗口共用一套 MaterialComposer，材质开关/强度跟着主配置走。
-        # 深色玻璃的额外压暗在 `GlassMenu._render_glass()` 里按主题处理。
         from ui.glass_menu import GlassMenu
 
         _t0 = (getattr(self, "theme_obj", None)
@@ -1047,261 +1061,67 @@ class AppRuntime:
             self.menu.addAction(act)
         self.menu.addSeparator()
         self.menu.addAction(quit_action)
+        # 每次弹出前刷新：开发者模式开关可能在两次之间变过，
+        # 主题/材质也可能变过（`_refresh_tray_menu` 会一并处理）。
         self.menu.aboutToShow.connect(
             lambda: log_action.setVisible(self._developer_mode()))
-        # 每次弹出前**重刷一次外观**。
-        #
-        # 用户反馈："深色下第一次打开文字是白色，第二次打开就变成黑色"。
-        # 样式表本身查过是对的（两次都是 #ffffff），所以问题出在
-        # 绘制/内部状态在两次弹出之间被改动了——托盘菜单是常驻对象，
-        # 两次弹出之间可能发生主题广播、材质重建、QSS 重排等。
-        #
-        # 与其去追"是哪一次副作用改坏了"，不如在弹出前把该做的都做一遍：
-        # 重新解析主题 → 重贴样式 → 清玻璃缓存。这样每次弹出的起点
-        # 都是确定的，不会带着上一次的残留状态。
         self.menu.aboutToShow.connect(self._refresh_tray_menu)
-        self.tray.setContextMenu(self.menu)
+
+        # 托盘点击：左键/双击唤起面板，右键弹菜单
+        self.tray.activated.connect(self._on_tray_activated)
 
         self.tray.setToolTip("颜文字输入辅助器")
         self.tray.show()
-
-        # 延迟校验：Qt 的 `show()` **不保证**图标真的进了系统托盘。
-        #
-        # ## 为什么必须校验
-        #
-        # `QSystemTrayIcon.isVisible()` 只表示"我想显示"，不表示注册成功。
-        # `Shell_NotifyIcon(NIM_ADD)` 失败时 Qt 全程静默——用户看到的是
-        # "程序在跑、热键能用、但托盘没有图标"，且日志里一条线索都没有。
-        #
-        # 判据是 `geometry()`：真正注册成功的图标会被任务栏安排到某个
-        # 坐标，返回非零矩形；没注册上的恒为 (0,0,0,0)。
-        #
-        # ## ⚠ 但不能等到 1.5 秒
-        #
-        # 实测：托盘注册失败时，Qt 认为"没有窗口也没有托盘"，
-        # 事件循环在 **0.1 秒** 就返回了——1.5 秒后才跑的校验永远等不到。
-        #
-        # 所以保活窗口必须**先于事件循环**建好。这里在建托盘的同时
-        # 就挂一个一次性的保活窗口，然后在下一个事件循环周期立刻判断：
-        # 托盘正常 → 拆掉保活窗口；托盘失败 → 留着它让程序活下去。
-        self._keep_alive_pending_tray()
-        QTimer.singleShot(0, self._verify_tray_visible)
 
         # 插件 UI 能力所需的宿主回调（托盘通知）；托盘此刻才就绪
         self.plugins.set_ui_hooks(
             notify=lambda title, message, ms: self.tray.showMessage(
                 title, message, QSystemTrayIcon.MessageIcon.NoIcon, int(ms)))
 
-    def _keep_alive_pending_tray(self):
-        """先挂一个隐藏窗口，等托盘校验结果决定是否拆掉。
+    def _on_tray_activated(self, reason):
+        """托盘图标被激活（左/右键）时的入口。
 
-        ## 为什么必须"提前挂"
+        ## 只保留 Qt 托盘这一条路
 
-        `QApplication` 的默认退出条件是"没有可见顶层窗口"。托盘程序启动时
-        不显示主窗口（要按热键才弹），**唯一存活依据就是托盘图标**。
+        之前有两条路：Qt 的 `QSystemTrayIcon` 和自建的原生 Win32 托盘兜底。
+        两条路共用同一个菜单对象，还要互相探测、互斥、隐藏对方——
+        复杂度和崩溃面都高，而且「关菜单必崩」就出在那套机制上。
 
-        托盘注册失败时（实测：进程完整性低于任务栏 → `Shell_NotifyIcon`
-        返回 `ACCESS_DENIED`），Qt 看到"没有窗口也没有托盘"，
-        事件循环**立刻返回**：
+        现在只走 Qt：
 
-            exec-returned code=0 elapsed=0.10s
+            左键单击 / 双击 → 唤起面板（与菜单第一项一致）
+            右键           → 在光标处弹出玻璃菜单
 
-        用户观感就是"双击闪一下就没"。
+        原生兜底整块删除（`core/native_tray.py` 仍保留，
+        供 `--diag` 的完整性/托盘诊断使用）。
 
-        但如果等到校验完再补窗口，那时事件循环早就退出了——实测把校验
-        延迟 1.5 秒，程序 0.1 秒就没了，校验代码根本没机会跑。
+        ## 为什么右键要自己弹菜单
 
-        所以顺序必须是：
-
-            建托盘 → **立刻挂保活窗口** → 下一个事件循环周期校验
-                   → 托盘正常 → 拆掉保活窗口
-                   → 托盘失败 → 留着它
-
-        ## 保活窗口为什么用户看不见
-
-        `WA_DontShowOnScreen`：不渲染、不进任务栏、Alt+Tab 也不出现，
-        但对 Qt 来说它是一个合法的顶层窗口，足以让事件循环不退出。
+        `QSystemTrayIcon.setContextMenu(menu)` 要求传入的是 `QMenu`。
+        新菜单是自绘的 `QWidget`（为了不动 `QMenu` 的窗口类型，见
+        `ui/glass_menu.py` 的说明），所以改为自己监听 `activated`、
+        自己 `popup()`——行为与之前一致。
         """
         try:
-            from PySide6.QtCore import Qt as _Qt
-            from PySide6.QtWidgets import QWidget
+            from PySide6.QtWidgets import QSystemTrayIcon as _QSTI
 
-            w = QWidget()
-            w.setAttribute(_Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            w.setWindowTitle("KaomojiAssistantKeepAlive")
-            w.resize(1, 1)
-            w.show()
-            self._keepalive_window = w
+            R = _QSTI.ActivationReason
+            if reason == R.Context:
+                self._show_tray_menu_at_cursor()
+            elif reason in (R.Trigger, R.DoubleClick):
+                self.window.toggle()
         except Exception as e:
-            append_log("warn", "tray", "无法创建保活窗口：%r" % (e,))
-
-    def _drop_keepalive(self):
-        """托盘确认可用，拆掉保活窗口（它只是为了撑住事件循环）。"""
-        w = getattr(self, "_keepalive_window", None)
-        self._keepalive_window = None
-        if w is None:
-            return
-        try:
-            w.hide()
-            w.deleteLater()
-        except Exception:
-            pass
-
-    def _keep_alive_without_tray(self):
-        """托盘确认不可用：**保留**保活窗口，让程序继续跑。
-
-        保留的是 `_keep_alive_pending_tray()` 已经建好的那个窗口；
-        若那时创建失败，这里再补一次。
-
-        托盘图标不是核心功能——热键、插件、数据处理都不依赖它。
-        为了一个图标让程序打不开，是本末倒置。
-        """
-        if getattr(self, "_keepalive_window", None) is not None:
-            append_log("warn", "tray",
-                       "托盘不可用，保活窗口继续维持程序运行，"
-                       "热键与主功能不受影响。")
-            return
-        self._keep_alive_pending_tray()
-        if getattr(self, "_keepalive_window", None) is not None:
-            append_log("warn", "tray",
-                       "托盘不可用，已补建保活窗口，热键与主功能不受影响。")
-
-    def _verify_tray_visible(self):
-        """确认托盘图标是否真的显示出来了；必要时用原生 API 兜底。
-
-        ## 原来的判断方式是错的，会造出「两个托盘」
-
-        最初用 `self.tray.geometry()` 是否全 0 来判断 Qt 托盘有没有注册成功。
-        实测两个方向都会出错：
-
-            真失败（UIPI 拒绝）        → geometry 是 0  ✓ 判断对
-            注册成功但任务栏还没回填   → geometry 也是 0 ✗ 误判成失败
-
-        误判的后果：以为 Qt 失败 → 注册原生托盘兜底 → 而 Qt 那边其实
-        也成功了 → 任务栏里出现**两个一模一样的图标**，
-        点哪个都不知道对应哪套菜单。
-
-        加"再等一轮"只是把误判概率压小，没根治——因为
-        `geometry()` 由任务栏**异步**回填，快慢完全不可控。
-
-        ## 现在：用同步探测替代异步状态
-
-        `core/tray_probe.can_register_tray()` 拿一个临时窗口试一次
-        `Shell_NotifyIcon(NIM_ADD)`：
-
-            返回 TRUE  → 通道是通的，Qt 托盘**必然**也注册成功了
-            返回 FALSE + err=5 → UIPI 拒绝，Qt 那边绝无可能成功
-
-        这个判断是同步的、确定的，不依赖任何回填时序。
-
-        ## 两条路必须互斥
-
-            探测通过 → **只信 Qt**，不动原生
-            探测失败 → 才注册原生，并确保 Qt 那个不显示
-        """
-        try:
-            from core import native_tray
-
-            ok, err = native_tray.probe_register()
-        except Exception as e:
-            append_log("warn", "tray", "托盘探测失败（按可用处理）：%r" % (e,))
-            ok, err = True, 0
-
-        if ok:
-            # 系统通道正常 → Qt 托盘一定能显示。
-            # **不要再注册原生**，否则就是两个图标。
-            self._drop_keepalive()
-            return
-
-        append_log("warn", "tray",
-                   "本进程无法向任务栏注册图标（错误码 %r），改用原生托盘" % (err,))
-
-        try:
-            from core.native_tray import NativeTray, explain_error
-        except Exception as e:
-            append_log("error", "tray", "无法加载原生托盘模块：%r" % (e,))
-            self._keep_alive_without_tray()
-            return
-
-        # 原生图标要接上点击回调，否则它是个"看得见但点不动"的图标。
-        # 点击时弹出与 Qt 完全相同的 GlassMenu，外观功能都不变。
-        #
-        # ## ⚠ 不能在回调里**直接**调用 Qt
-        #
-        # 这个回调是从 **Win32 窗口过程**（`_proc`）里同步调用的——那是
-        # 我们自己的 `DefWindowProc` 链条，**不在 Qt 的事件循环之内**。
-        #
-        # 而 `menu.popup()` 内部会开一个**嵌套事件循环**（菜单就是模态的）。
-        # 在非 Qt 的窗口过程里开嵌套事件循环，等于让 Qt 的栈被递归压进去：
-        # 主题广播、样式重贴、玻璃自绘都会在这期间反复触发，
-        # 实测表现就是**右键一瞬间剧烈卡顿，随后崩溃**。
-        #
-        # 所以这里**只做一件事**：把真正的弹菜单动作投递给 Qt 事件循环，
-        # 由 `QTimer.singleShot(0, ...)` 在下一轮消息循环里执行。
-        # 这样它就回到了 Qt 的正常上下文，和 `aboutToShow` 里的
-        # 刷新逻辑走的是同一条路径。
-        def _on_native_click(hwnd, event):
-            try:
-                from PySide6.QtCore import QTimer
-
-                QTimer.singleShot(0, self._show_tray_menu_at_cursor)
-            except Exception as e:
-                append_log("warn", "tray", "原生托盘菜单投递失败：%r" % (e,))
-
-        # ⚠ 这个回调由 Win32 的 `DefWindowProc` 链条同步触发，
-        #   不在 Qt 的事件循环里。**绝不能在回调里直接调 Qt 的阻塞 API**
-        #   （`menu.popup()` 会开嵌套事件循环，在非 Qt 上下文里会重入崩溃）。
-        #   所以上面只做 `QTimer.singleShot`，把真正的动作排到下一轮。
-        #
-        #   实测：右键 → 剧烈卡顿 → 崩溃。改动前是直接同步调
-        #   `_show_tray_menu_at_cursor()`，那里面又有一次
-        #   `_refresh_tray_menu()`（与 aboutToShow 重复，每次刷新两遍）。
-
-        nt = NativeTray(tip="颜文字输入辅助器", on_click=_on_native_click)
-        try:
-            nt.set_qicon(self.tray.icon())
-        except Exception:
-            pass
-
-        ok2, err2 = nt.show()
-        if ok2:
-            self._native_tray = nt      # 持有引用，防止被 GC
-            append_log("info", "tray", "原生托盘图标已注册（兜底生效）")
-            self._drop_keepalive()
-            # ⚠ 把 Qt 那个藏掉。
-            #
-            # 虽然探测说"本进程注册不了"，但 Qt 可能有别的注册时机
-            # （比如它内部重试过）。只要原生已经顶上了，Qt 的绝不能
-            # 同时出现——两个图标比一个都没有更让人困惑。
-            try:
-                self.tray.hide()
-            except Exception:
-                pass
-        else:
-            append_log("error", "tray",
-                       "原生托盘也失败：%s（错误码 %r）。"
-                       "托盘图标将不可用，但热键与主功能不受影响。"
-                       % (explain_error(err2), err2))
-            # 两种托盘都失败 → 必须开隐藏窗口让事件循环活下去，
-            # 否则 Qt 认为"没有窗口也没有托盘"，事件循环立刻退出。
-            self._keep_alive_without_tray()
+            append_log("warn", "tray", "托盘激活处理失败：%r" % (e,))
 
     def _show_tray_menu_at_cursor(self):
-        """在光标位置弹出托盘菜单（原生托盘点击时用）。
+        """在光标位置弹出托盘菜单。
 
-        ## 为什么要自己取坐标
+        ## 为什么用光标位置
 
-        Qt 的 `QSystemTrayIcon` 在弹出 `contextMenu` 时会自动算位置；
-        但原生托盘走的是自己注册的 Win32 回调，那里拿不到这个信息。
-
-        用 `GetCursorPos` 现取——用户点击图标时光标必然在图标上，
-        这个位置正好就是菜单该出现的地方。
-
-        ## 为什么菜单要复用 `self.menu`
-
-        托盘菜单是 `GlassMenu`（自绘玻璃底 + 主题跟随），外观已经调好。
-        如果为了原生兜底另做一个菜单，两套外观迟早不一致。
-        复用同一个对象，两条路径的观感完全相同。
+        原来用 `QSystemTrayIcon.setContextMenu()` 时，Qt 会自动算菜单该出现的
+        位置（贴着托盘图标）。现在菜单由我们自己在 `activated` 里弹出，
+        Qt 不再代劳——用 `GetCursorPos` 现取，用户点图标时光标就在图标上，
+        这个位置正好是菜单该出现的地方。
         """
         if getattr(self, "menu", None) is None:
             return
@@ -1314,27 +1134,9 @@ class AppRuntime:
             pt = wintypes.POINT()
             ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
 
-            # ⚠ **不要在这里再调 `_refresh_tray_menu()`。**
-            #
-            # `menu.aboutToShow` 已经连着它（见 `_build_tray` 里的
-            # `self.menu.aboutToShow.connect(self._refresh_tray_menu)`）。
-            # `popup()` 会触发 `aboutToShow`，所以刷新本来就会发生一次。
-            #
-            # 这里再显式调一次 = **每次右键刷新两遍**。而一次刷新包括：
-            #
-            #     解析主题 → 清玻璃 composer 缓存 → 清 QSS 再重贴（强制
-            #     repolish）→ menu.update()
-            #
-            # 其中 GlassMenu 的自绘玻璃要在 `paintEvent` 里做图像合成。
-            # 在 `popup()` 即将显示菜单的当口同步做两遍，实测表现就是
-            # **右键瞬间剧烈卡顿，随后崩溃**。
-            #
-            # 交给 `aboutToShow` 就够了——它本来就是为"每次弹出前刷新"
-            # 设计的，且时机在菜单真正绘制之前，不会和绘制抢资源。
-
             self.menu.popup(QPoint(pt.x, pt.y))
         except Exception as e:
-            append_log("warn", "tray", "托盘菜单定位失败：%r" % (e,))
+            append_log("warn", "tray", "托盘菜单弹出失败：%r" % (e,))
 
     def _schedule_startup_hooks(self):
         """投递「欢迎更新」弹窗与插件 startup 事件（顺序敏感）。
@@ -2161,8 +1963,7 @@ class AppRuntime:
         self.app.setStyleSheet(
             theme.style_sheet(glass=_glass_enabled(self.config)))
         if self.menu is not None:
-            self.menu.setStyleSheet(theme.menu_style(
-            glass=getattr(self.menu, "material_enabled", lambda: False)()))
+            self._theme_tray_menu(theme)
         set_app_theme(theme)
         if self.window is not None:
             self.window.apply_config(self.config)
@@ -2224,40 +2025,36 @@ class AppRuntime:
     def _theme_tray_menu(self, theme=None):
         """给托盘右键菜单换肤。
 
-        ## 为什么要单独处理
+        ## 为什么仍需单独处理
 
-        独立 `QMenu`（由托盘图标弹出、无父 widget）**不继承 app 的全局
-        QSS**，所以主题切换后它仍是系统默认的白底黑字——与整体风格脱节。
-        创建时虽然涂过一次色，但那个样式是**快照**，切主题后不会自己更新，
-        必须由 ThemeController 的广播重新推一次。
+        菜单是一个**独立的顶层弹窗**（无父 widget），它的颜色取自
+        `_menu_surface_theme()` 解析出来的主题（支持「外观 → 托盘菜单 →
+        独立配置」的覆盖）。主题切换后要让它重新取色、重画。
 
-        ## 支持单独配置（surface="menu"）
+        ## 现在怎么"换肤"
 
-        菜单很小，有时主窗口用深色、菜单反而保持浅色更好认。所以这里
-        不再直接复用主主题，而是按 `menu` 表面解析：
+        新 `GlassMenu` 是自绘控件（见 `ui/glass_menu.py`）：
+        颜色由它在 `paintEvent` 里直接从主题对象取，玻璃底由
+        `MaterialComposer` 按当前配置渲染。所以这里只需：
 
-            主配置 ← menu 表面的覆盖层（用户在外观页为托盘菜单单独设的）
+            1. 按 menu 表面解析出主题（供 `_render_glass` 取明暗）
+            2. 清掉玻璃缓存并重绘（`refresh_material()`）
 
-        没单独设过就沿用主配置，行为和以前一致。
+        不再需要 QSS —— 之前那套 `setStyleSheet("") + setStyleSheet(...)`
+        是给 `QMenu` 用的；现在的自绘实现根本不读 QSS。
         """
         menu = getattr(self, "menu", None)
         if menu is None:
             return
         try:
-            t = self._menu_surface_theme(theme)
-            # 自绘玻璃：刷新 composer（读 menu 表面配置）+ 清缓存重绘。
-            # QSS 只负责菜单项的文字/选中色，背景由 GlassMenu 自绘。
+            # 菜单取主题的路径与原来一致：`theme_provider` 指向
+            # `_menu_surface_theme()`（见 `_build_tray`），每次渲染/弹出时
+            # 现取——所以「托盘菜单独立配置」覆盖主主题的行为不变。
+            #
+            # 这里只需清掉玻璃缓存并重绘。颜色/明暗由菜单的 `paintEvent`
+            # 直接从 `_menu_surface_theme()` 解析出的主题里读。
             if hasattr(menu, "refresh_material"):
                 menu.refresh_material()
-            # 样式表重贴前先清空一次。
-            #
-            # Qt 对"同一个 widget 反复 setStyleSheet"有内部复用/增量处理，
-            # 常驻的 QMenu 在两次弹出之间重贴同一个串时，偶尔不会触发完整
-            # 的 repolish，表现为"第二次打开观感变了"。
-            # 先置空再设置，强制走一次完整的样式解析。
-            menu.setStyleSheet("")
-            menu.setStyleSheet(t.menu_style(
-                glass=bool(getattr(menu, "material_enabled", lambda: False)())))
             try:
                 menu.update()
             except Exception:
